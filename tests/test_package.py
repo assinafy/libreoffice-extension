@@ -22,6 +22,12 @@ def test_registration_and_build_archive(tmp_path):
         assert "description.xml" in names and "assinafy_addon.py" in names
         assert "pythonpath/assinafy/client.py" in names
         assert "pythonpath/certifi/cacert.pem" in names
+        assert "pythonpath/assinafy/resources/authentication.py" not in names
+        assert all(
+            b"users/api-keys" not in archive.read(name)
+            for name in names
+            if name.endswith(".py")
+        )
         assert not any("__pycache__" in name or name.endswith(".pth") for name in names)
         assert {
             name.removeprefix("pythonpath/assinafy_libreoffice/")
@@ -40,6 +46,8 @@ def test_registration_and_build_archive(tmp_path):
         for entry in manifest:
             assert entry.attrib["{http://openoffice.org/2001/manifest}full-path"] in names
         deployment = json.loads(archive.read("pythonpath/assinafy_libreoffice/deployment.json"))
+        dependencies = json.loads(archive.read("DEPENDENCIES.json"))
+        assert dependencies["assinafy"] == "2.4.0"
         assert deployment["client_id"] == builder.Config.client_id
         assert deployment["client_id"] and "client_secret" not in deployment
         assert deployment["environment"] == "production"

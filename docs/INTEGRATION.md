@@ -2,10 +2,10 @@
 
 The [live API reference](https://api.assinafy.com.br/v1/docs) and its
 [OpenAPI document](https://api.assinafy.com.br/v1/docs/openapi.json) define the
-wire contract. The extension bundles the published Assinafy Python SDK 2.3.0.
+wire contract. The extension bundles the published Assinafy Python SDK 2.4.0.
 Every SDK resource method includes request and response documentation in its
 docstring; the complete SDK reference is in the
-[official repository](https://github.com/assinafy/python-sdk/tree/v2.3.0).
+[official repository](https://github.com/assinafy/python-sdk/tree/v2.4.0).
 
 ## Runtime and boundaries
 
@@ -531,7 +531,7 @@ polls on demand and registers no webhook or background scheduler.
 
 ## Envelopes and embedded signing
 
-These API resources are included in SDK 2.3.0. The four native commands manage
+These API resources are included in SDK 2.4.0. The four native commands manage
 individual documents and contracts; envelope management stays in the Assinafy
 application. Documents inside envelopes retain their assignments, artifacts and
 contract terms. `409/EnvelopeOpen` prevents individual deletion while their
@@ -611,11 +611,6 @@ Load it inside the registered origin within five minutes using the official
 Embed SDK. Each opening needs a new token; never log the URL. Browser events
 must be checked against document status on the backend before taking action.
 Certificate and biometric signers use the hosted signing flow.
-
-Production and staging are separate deployments. Consult each live spec before
-using a new route. Scheduled sends, watchers, signer capacities, document-level
-notification history and envelope reminder pricing are currently staging-only;
-the production extension does not call them.
 
 ## Signed webhooks
 
