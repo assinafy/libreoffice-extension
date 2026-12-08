@@ -17,7 +17,9 @@ from assinafy_libreoffice import __version__  # noqa: E402
 from assinafy_libreoffice.config import Config  # noqa: E402
 
 DEPENDENCIES = dict(
-    line.split("==") for line in (ROOT / "requirements-oxt.txt").read_text().splitlines() if line
+    line.split()[0].split("==")
+    for line in (ROOT / "requirements-oxt.txt").read_text().splitlines()
+    if line
 )
 
 

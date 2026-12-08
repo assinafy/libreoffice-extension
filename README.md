@@ -9,7 +9,7 @@ localmente e enviado à Assinafy somente após confirmação.
 1. Instale o LibreOffice 26.8 ou posterior com Python/UNO 3.11+. No Linux,
    instale também o provedor de scripts Python quando a distribuição o separar.
 2. Abra **Ferramentas → Gerenciador de extensões → Adicionar**, selecione
-   `assinafy-1.3.3.oxt` e reinicie o LibreOffice.
+   `assinafy-1.3.4.oxt` e reinicie o LibreOffice.
 3. Abra **Assinafy → Conectar conta** e clique em **Conectar**.
 
 O pacote já contém o SDK Assinafy e suas dependências. A rede deve permitir

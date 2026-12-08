@@ -665,7 +665,7 @@ build on 3.11.
 
 ```sh
 python3.11 -m venv .venv
-.venv/bin/python -m pip install -r requirements-oxt.txt
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-oxt.txt
 .venv/bin/python -m pip install pytest ruff build
 .venv/bin/python -m pytest
 .venv/bin/ruff check .
@@ -674,10 +674,11 @@ docker build -f scripts/Dockerfile.smoke -t assinafy-libreoffice-smoke .
 docker run --rm --init -v "$PWD:/workspace:ro" assinafy-libreoffice-smoke
 ```
 
-`requirements-oxt.txt` pins the SDK and every runtime dependency. Keep the SDK
-pin in `pyproject.toml` synchronized. The packager rejects version drift and
-path, URL or editable installs. Its explicit allowlist includes application
-code, public deployment settings, SDK dependencies and their licenses.
+`requirements-oxt.txt` pins the SDK and every runtime dependency to its
+universal PyPI wheel hash. Keep the SDK pin in `pyproject.toml` synchronized.
+The packager rejects version drift and path, URL or editable installs. Its
+explicit allowlist includes application code, public deployment settings, SDK
+dependencies and their licenses.
 
 When changing the integration, run the full matching SDK release's tests
 against the installed PyPI distribution, with the SDK's `pythonpath` setting
@@ -688,7 +689,7 @@ exports, native dialogs, signing choices, confirmations and password storage.
 It also covers contract search, partial edits, all three instrument types,
 amendment renewal overrides, and lifecycle confirmations.
 
-Use runtime environment variables for sandbox credentials and authorized test
+Use runtime environment variables for test credentials and authorized test
 contacts. Keep profiles, documents, logs and credentials out of packages and
 version control. Native user confirmation is required before notifications or
 document deletion. `AGENTS.md` and `CLAUDE.md` are local, ignored guidance.

@@ -78,6 +78,15 @@ def test_dependency_drift_rejected_before_replacing_output(tmp_path, monkeypatch
     assert output.read_bytes() == b"existing release"
 
 
+def test_runtime_dependencies_are_hash_locked():
+    requirements = Path("requirements-oxt.txt").read_text().splitlines()
+    assert requirements
+    assert all(
+        len(line.split()) == 2 and line.split()[1].startswith("--hash=sha256:")
+        for line in requirements
+    )
+
+
 def test_editable_or_local_sdk_rejected_before_replacing_output(tmp_path, monkeypatch):
     import importlib.metadata
 

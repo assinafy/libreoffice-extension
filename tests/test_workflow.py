@@ -292,6 +292,16 @@ def test_existing_assignment_and_deletion_status(backend):
     assert any(method == "DELETE" for method, _, _ in events)
 
 
+@pytest.mark.parametrize("failure", [409, httpx.ReadTimeout("response lost")])
+def test_delete_is_not_replayed_after_an_uncertain_result(backend, failure):
+    workflow, events, records, _, failures = backend
+    failures[("DELETE", "documents/doc1")] = failure
+    with pytest.raises(AssinafyError):
+        workflow.delete("doc1")
+    assert sum(method == "DELETE" for method, _, _ in events) == 1
+    assert ("doc1", "deleted") not in records
+
+
 def test_resume_estimates_existing_document_without_another_upload(backend):
     workflow, events, _, _, _ = backend
     assert workflow.estimate("doc1", [RECIPIENT])["has_sufficient_resources"]
