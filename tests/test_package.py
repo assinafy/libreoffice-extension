@@ -2,6 +2,7 @@ import ast
 import json
 import os
 import runpy
+import tomllib
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -47,7 +48,9 @@ def test_registration_and_build_archive(tmp_path):
             assert entry.attrib["{http://openoffice.org/2001/manifest}full-path"] in names
         deployment = json.loads(archive.read("pythonpath/assinafy_libreoffice/deployment.json"))
         dependencies = json.loads(archive.read("DEPENDENCIES.json"))
-        assert dependencies["assinafy"] == "2.4.0"
+        project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+        assert project["version"] == builder.__version__
+        assert f"assinafy=={dependencies['assinafy']}" in project["dependencies"]
         assert deployment["client_id"] == builder.Config.client_id
         assert deployment["client_id"] and "client_secret" not in deployment
         assert deployment["environment"] == "production"

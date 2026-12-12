@@ -17,12 +17,13 @@ from com.sun.star.document.MacroExecMode import NEVER_EXECUTE
 from com.sun.star.document.UpdateDocMode import NO_UPDATE
 
 from .config import load_config, write_private
-from .contracts import RELATIONS, TERM_FIELDS, parse_term
+from .contracts import RELATIONS, TERM_FIELDS, contract_timestamp, parse_term
 from .oauth import OAuth, decode_tokens
 from .workflow import (
     Recipient,
     Workflow,
     error_message,
+    validate_cost,
     validate_pdf,
     validate_request,
 )
@@ -556,9 +557,9 @@ class App:
         workflow = self.get_workflow()
         account = self.busy("Consultando workspace", workflow.account_info)
         if document_id:
-            existing = self.busy("Consultando documento", lambda: workflow.document(document_id))
-            if existing.get("assignment"):
-                raise ValueError("Este documento já tem um envio. Consulte o status.")
+            existing = self.busy(
+                "Consultando documento", lambda: workflow.unassigned_document(document_id)
+            )
             info = {"title": existing.get("name", document_id)}
         elif doc is None:
             doc, pdf_filter, info = self.active_document()
@@ -613,7 +614,7 @@ class App:
                 "Documento preservado: " + document_id
             )
             return {"status": "prepared", "document_id": document_id}
-        cost = estimate.get("total_credits", estimate.get("credits", "—"))
+        cost = validate_cost(estimate.get("total_credits"))
         if not self.box(
             f"Enviar os convites pelos canais indicados agora?\n\n{summary}\n\n"
             f"Mensagem: {message}\nExpiração: {expires_at or 'sem expiração'}\n"
@@ -624,10 +625,10 @@ class App:
         assignment = self.busy(
             "Enviando convites", lambda: workflow.send(
                 document_id, recipients, message, expires_at,
-                max_total_credits=estimate["total_credits"],
+                max_total_credits=cost,
             )
         )
-        self.box("Convites enviados.\nDocumento: " + document_id)
+        self.box("Pedido criado. Confira a entrega em Notificações.\nDocumento: " + document_id)
         return {"status": "sent", "document_id": document_id, "assignment_id": assignment["id"]}
 
     def history(self, *, contracts=False):
@@ -695,11 +696,10 @@ class App:
 
     def document_details(self, document_id):
         workflow = self.get_workflow()
-        doc = self.busy("Atualizando status", lambda: workflow.document(document_id))
+        doc, signers = {}, []
         d = Dialog(self, "Assinafy — acompanhar", 490, 355)
-        d.label("document", doc.get("name", document_id), 14, 12, 460)
+        title = d.label("document", "", 14, 12, 460)
         status = d.label("status", "", 14, 34, 460, 28)
-        signers = (doc.get("assignment") or {}).get("signers", [])
         listing = d.add(
             "ListBox",
             "signers",
@@ -711,10 +711,19 @@ class App:
         )
 
         def refresh():
-            nonlocal doc
+            nonlocal doc, signers
+            previous = doc.get("assignment")
             doc = self.busy("Atualizando status", lambda: workflow.document(document_id))
-            status.getModel().Label = "Status: " + doc.get("status", "") + " · " + document_id
-            signers[:] = (doc.get("assignment") or {}).get("signers", [])
+            title.getModel().Label = doc.get("name", document_id)
+            text = "Status: " + doc.get("status", "") + " · " + document_id
+            if envelope := doc.get("envelope"):
+                text += "\nEnvelope: " + envelope["name"]
+            status.getModel().Label = text
+            signers = (doc.get("assignment") or {}).get("signers", [])
+            if not previous and any(
+                s.get("verification_method") == "DigitalCertificate" for s in signers
+            ):
+                selection.getModel().SelectedItems = (3,)
             listing.getModel().StringItemList = tuple(
                 f"{s.get('step', 1)}. {s.get('full_name', '')} <{s.get('email', '')}> · "
                 + ("assinado" if s.get("completed") else "pendente")
@@ -727,22 +736,17 @@ class App:
             self.compose(document_id)
             refresh()
 
-        def resend():
+        def selected_signer():
             selected = listing.getSelectedItemPos()
             if selected < 0:
                 raise ValueError("Selecione um signatário.")
-            signer = signers[selected]
-            signer_id = signer["id"]
-            current = self.busy("Atualizando destinatário", lambda: workflow.document(document_id))
-            signer = next(
-                (s for s in (current.get("assignment") or {}).get("signers", [])
-                 if s.get("id") == signer_id), None,
-            )
-            if signer is None:
-                raise ValueError("O signatário não pertence mais a este envio.")
-            estimate = self.busy(
-                "Consultando custo",
-                lambda: workflow.resend(document_id, signer["id"], estimate_only=True),
+            return signers[selected]
+
+        def resend():
+            signer_id = selected_signer()["id"]
+            signer, estimate = self.busy(
+                "Consultando destinatário e custo",
+                lambda: workflow.resend(document_id, signer_id, estimate_only=True),
             )
             if estimate.get("has_sufficient_credits") is not True:
                 raise ValueError("O workspace não tem recursos suficientes para reenviar.")
@@ -751,7 +755,7 @@ class App:
                 "Canais: " + ", ".join(signer.get("notification_methods") or ["não informado"])
                 + "\n"
                 "WhatsApp: " + (signer.get("whatsapp_phone_number") or "—") + "\n"
-                "Créditos estimados: " + str(estimate.get("total", "—")),
+                "Créditos estimados: " + str(validate_cost(estimate.get("total"))),
                 query=True,
             ):
                 self.busy(
@@ -761,18 +765,22 @@ class App:
                 refresh()
 
         def notifications():
-            selected = listing.getSelectedItemPos()
-            if selected < 0:
-                raise ValueError("Selecione um signatário.")
-            signer = signers[selected]
-            history = signer.get("notification_history") or []
+            signer = selected_signer()
+            history = self.busy(
+                "Consultando notificações",
+                lambda: workflow.notification_history(document_id, signer["id"]),
+            )
             self.box(
                 "Notificações: " + signer.get("full_name", "") + "\n"
                 + "Canais: " + ", ".join(signer.get("notification_methods") or ["não informado"])
-                + "\n\n" + ("\n".join(
-                    f"{entry.get('event', '')}: {entry.get('status', '')} · "
-                    f"{entry.get('sent_at') or entry.get('failed_at') or '—'} · "
-                    f"{entry.get('error_code') or ''} · {entry.get('error_message') or ''}"
+                + "\nA abertura registrada não comprova a leitura.\n\n"
+                + ("\n\n".join(
+                    f"{entry['event']}: {entry['status']}\n"
+                    f"Envio: {entry.get('sent_at') or '—'} · "
+                    f"Entrega: {entry.get('delivered_at') or '—'}\n"
+                    f"Abertura: {entry.get('opened_at') or '—'} · "
+                    f"Falha: {entry.get('failed_at') or '—'}\n"
+                    f"{entry.get('error_code') or ''} {entry.get('error_message') or ''}".strip()
                     for entry in history
                 ) or "Nenhuma notificação registrada. Etapas futuras aguardam a anterior.")
             )
@@ -805,12 +813,17 @@ class App:
                 "Excluir este documento da Assinafy?\n\n"
                 + doc.get("name", document_id)
                 + "\n\nEsta ação exclui o documento; não preserva uma cópia assinada. "
-                "Baixe os artefatos necessários primeiro."
-                "\nSe o documento estiver em revisão de identidade, a exclusão cancela "
-                "a revisão e notifica todos os signatários.",
+                "Baixe os artefatos necessários primeiro. Envios agendados para este documento "
+                "não poderão ser concluídos."
+                "\nSe houver assinatura ou revisão de identidade pendente, a exclusão cancela "
+                "o pedido e notifica todos os signatários e o responsável.",
                 query=True,
             ):
-                self.busy("Excluindo documento", lambda: workflow.delete(document_id))
+                assignment_id = (doc.get("assignment") or {}).get("id")
+                self.busy(
+                    "Excluindo documento",
+                    lambda: workflow.delete(document_id, confirmed_assignment=assignment_id),
+                )
                 d.control.endExecute()
 
         artifacts = (
@@ -829,9 +842,7 @@ class App:
             20,
             Dropdown=True,
             StringItemList=tuple(label for _, label in artifacts),
-            SelectedItems=(3 if any(
-                s.get("verification_method") == "DigitalCertificate" for s in signers
-            ) else 0,),
+            SelectedItems=(0,),
         )
         d.button("download", "Baixar…", 344, 205, 130, fn=download)
         d.button("refresh", "Atualizar", 14, 237, fn=refresh)
@@ -928,7 +939,7 @@ class App:
 
         def unlink():
             if self.box("Desvincular este instrumento pendente do contrato principal?", query=True):
-                payload = {"parent_document_id": None, "updated_at": current["updated_at"]}
+                payload = {"parent_document_id": None, "updated_at": contract_timestamp(current)}
                 self.busy("Desvinculando instrumento",
                           lambda: workflow.update_contract(document_id, payload))
                 refresh()
@@ -947,7 +958,7 @@ class App:
             ))
 
         def renew():
-            payload = {"term": current["term"], "updated_at": current["updated_at"]}
+            payload = {"term": current["term"], "updated_at": contract_timestamp(current)}
             if self.box(
                 f"Renovar o período {current['term']} por "
                 f"{current.get('renewal_term_months') or 12} meses?\n"
@@ -969,7 +980,7 @@ class App:
             form.button("cancel", "Cancelar", 326, 136, kind=2)
             if form.execute() == 1:
                 payload = {"reason": form.values["reason"]["Text"].strip(),
-                           "updated_at": current["updated_at"]}
+                           "updated_at": contract_timestamp(current)}
                 if self.box("Encerrar este contrato?\n\nMotivo: " + payload["reason"], query=True):
                     self.busy("Encerrando contrato",
                               lambda: workflow.terminate_contract(document_id, payload))
@@ -1056,7 +1067,7 @@ class App:
         summary = "\n".join(f"{labels[key]}: {value if value is not None else 'remover'}"
                             for key, value in payload.items())
         if current:
-            payload["updated_at"] = current["updated_at"]
+            payload["updated_at"] = contract_timestamp(current)
         if self.box("Salvar estas alterações?\n\n" + summary, query=True):
             self.busy("Salvando termos", lambda: workflow.update_contract(document_id, payload))
 

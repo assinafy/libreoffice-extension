@@ -9,7 +9,7 @@ localmente e enviado à Assinafy somente após confirmação.
 1. Instale o LibreOffice 26.8 ou posterior com Python/UNO 3.11+. No Linux,
    instale também o provedor de scripts Python quando a distribuição o separar.
 2. Abra **Ferramentas → Gerenciador de extensões → Adicionar**, selecione
-   `assinafy-1.3.4.oxt` e reinicie o LibreOffice.
+   `assinafy-1.4.0.oxt` e reinicie o LibreOffice.
 3. Abra **Assinafy → Conectar conta** e clique em **Conectar**.
 
 O pacote já contém o SDK Assinafy e suas dependências. A rede deve permitir
@@ -68,9 +68,10 @@ verificados; certificados aceitam CNPJ numérico ou alfanumérico, e biometria
 aceita somente CPF.
 
 Mensagem e expiração são opcionais. A expiração usa RFC 3339 com fuso, como
-`2030-12-31T23:59:00Z`, e deve estar pelo menos uma hora no futuro. Contatos
-existentes são encontrados pelo e-mail: dados de identidade e telefone ausentes
-são preenchidos, mas divergências devem ser corrigidas na Assinafy.
+`2030-12-31T23:59:00Z`. Escolha uma data pelo menos uma hora no futuro, até
+`2106-02-07T06:28:15Z`. A extensão busca contatos pelo e-mail e preenche
+apenas os dados ausentes. Se o nome, e-mail, CPF/CNPJ ou telefone salvo
+divergir do confirmado, corrija o contato na Assinafy antes de enviar.
 
 ### 3. Revisar e enviar
 
@@ -92,8 +93,11 @@ não cria outra cópia.
 ### 4. Acompanhar e reenviar
 
 Em **Assinafy → Envios recentes**, pesquise, navegue e escolha **Acompanhar**.
-**Atualizar** consulta documento e signatários. **Notificações** mostra cada
-envio ou falha e a explicação retornada pela API.
+**Atualizar** consulta documento e signatários e mostra o nome do envelope
+quando houver. Para conferir a entrega, selecione um signatário e clique em
+**Notificações**. O histórico mostra horários de envio, entrega, abertura
+e falha, além da explicação de eventuais erros. A abertura pode ser automática
+e não comprova a leitura. A ausência de registro também não exclui a leitura.
 
 **Reenviar convite** atualiza o destinatário, consulta o custo e mostra e-mail,
 canal, telefone e créditos antes de pedir confirmação. Uma leitura final compara
@@ -121,10 +125,12 @@ conserva o ID conhecido para recuperação.
 | `pades` | PDF com assinaturas ICP-Brasil, quando disponível. |
 | `bundle` | ZIP com os artefatos disponíveis. |
 
-A extensão não sobrescreve arquivos locais. **Excluir** exige confirmação e só
-funciona quando o status atual é removível. Baixe antes o que precisa guardar.
-Em revisão de identidade, excluir cancela o documento e notifica os signatários;
-a confirmação informa essa consequência.
+A extensão preserva arquivos locais existentes. **Excluir** exige confirmação
+e só funciona quando o status atual permite. Baixe antes o que precisa guardar.
+Se o documento receber um pedido de assinatura depois da confirmação, a
+exclusão é bloqueada. Excluir durante a assinatura ou a revisão de identidade
+cancela o pedido e notifica os signatários e o responsável. Envios agendados
+para um documento excluído falharão.
 
 ## Gestão de contratos
 

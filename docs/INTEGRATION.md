@@ -2,10 +2,10 @@
 
 The [live API reference](https://api.assinafy.com.br/v1/docs) and its
 [OpenAPI document](https://api.assinafy.com.br/v1/docs/openapi.json) define the
-wire contract. The extension bundles the published Assinafy Python SDK 2.4.0.
+wire contract. The extension bundles the published Assinafy Python SDK 2.6.0.
 Every SDK resource method includes request and response documentation in its
 docstring; the complete SDK reference is in the
-[official repository](https://github.com/assinafy/python-sdk/tree/v2.4.0).
+[official repository](https://github.com/assinafy/python-sdk/tree/v2.6.0).
 
 ## Runtime and boundaries
 
@@ -29,6 +29,29 @@ Network operations run in a worker. Document access, credential storage and
 dialogs run on the office thread through `App.on_main()`. One office process
 owns its profile. Tests use an isolated profile.
 
+### Native command flow
+
+The protocol handler accepts only these four commands. Dialog cancellation
+returns control to LibreOffice without invoking the next operation.
+
+| Command | Native operations | Workflow and result |
+| --- | --- | --- |
+| `Settings` | `settings` opens the browser or disconnects. `load_tokens` and `save_tokens` use the password container. | `OAuth.connect` exchanges the callback. `account_info` selects the workspace. `OAuth.disconnect` revokes the grant. |
+| `Send` | `active_document`, `compose` and `recipient_dialog` collect local input. `send_flow` exports and calls `preview`. | `prepare` uploads after approval and returns document ID, filename, PDF SHA-256 and `estimate`. A second approval calls `send`, which resolves contacts and returns the assignment. |
+| `History` | `history` searches with `list_documents`. `document_details` refreshes with `document`. | `notification_history` returns the selected signer's entries. `resend` first returns the signer and estimate, then the confirmed resend result. `download` returns bytes. `delete` records successful deletion. Resume calls `compose` with the existing ID. |
+| `Contracts` | `history(contracts=True)` searches with `list_contracts`. `contract_details` reads terms and the related family. | `contract_editor` collects only changes for `update_contract`. Link and unlink use the same operation. `renew_contract` and `terminate_contract` return the updated root. |
+
+`App.busy` runs network calls in a worker while the dialog is open.
+`Workflow.call` checks scopes and uses the selected account for SDK requests.
+`App.record` writes only local document ID, environment and operation status
+to the profile's private `assinafy/history.json` file. The recent-document
+list comes from the API. A failed operation with a known document ID shows
+that ID for recovery. `send_flow` returns one of the following local results.
+
+- `{"status":"cancelled"}` before upload
+- `{"status":"prepared","document_id":"document-id"}` after upload without submission
+- `{"status":"sent","document_id":"document-id","assignment_id":"assignment-id"}` after creation
+
 ## Connection
 
 The production public client and registered HTTPS callback are supplied in
@@ -36,8 +59,9 @@ The production public client and registered HTTPS callback are supplied in
 secret. The extension requests `documents:read documents:write offline_access`.
 
 1. Discover `https://auth.assinafy.com.br/.well-known/oauth-authorization-server`.
-   Check the issuer and authorization, token and revocation endpoints, S256,
-   and support for public clients (`none`).
+   Check the issuer and authorization, token and revocation endpoints. Require
+   `code_challenge_methods_supported` to contain `S256` and
+   `token_endpoint_auth_methods_supported` to contain `none` in JSON arrays.
 2. Bind an ephemeral IPv4 loopback port. Generate a new verifier and random
    state for each attempt; the state also identifies the loopback port.
 3. Open `https://auth.assinafy.com.br/oauth/authorize` with these parameters:
@@ -87,36 +111,71 @@ secret. The extension requests `documents:read documents:write offline_access`.
 7. `accounts.list()` selects the single workspace authorized by the connection.
    Subsequent SDK clients send `Authorization: Bearer ACCESS_TOKEN`.
 
-Refresh posts `grant_type=refresh_token`, `refresh_token`, `client_id` and
-`resource` to the same endpoint. Every successful refresh must return a new
-refresh token valid for a fresh 30 days. A process-wide lock serializes refresh
-and revocation; saved tokens are re-read under the lock. Invalidate the old
+Each successful refresh returns a new refresh token valid for 30 days.
+A process-wide lock serializes refresh and revocation. Read saved tokens
+again under the lock. Invalidate the old
 stored token before sending it, and save the replacement before using it.
-Only DNS, connection, TLS-handshake or proxy-tunnel failures preserve the old
-token. A timeout, malformed response, missing replacement or `invalid_grant`
+Discovery failures preserve the old token. Once exchange starts, only
+DNS, connection, TLS-handshake or proxy-tunnel failures preserve it. A timeout, malformed response, missing replacement or `invalid_grant`
 requires reconnection. Token requests never retry automatically.
 
-Disconnect posts `client_id` and `token` to `/v1/oauth/revoke`, then clears
-local tokens. HTTPS clients verify certificates and require TLS 1.2 or newer.
+Refresh uses the same token endpoint, form encoding and response fields as the code exchange.
+
+```text
+grant_type=refresh_token
+client_id=PUBLIC_CLIENT_ID
+refresh_token=CURRENT_REFRESH_TOKEN
+resource=https://api.assinafy.com.br
+```
+
+Disconnect sends a form to `POST /v1/oauth/revoke`.
+
+```text
+client_id=PUBLIC_CLIENT_ID
+token=CURRENT_REFRESH_OR_ACCESS_TOKEN
+```
+
+Prefer the refresh token to revoke the entire grant. The API returns HTTP 200
+even for an already revoked token. No response body is required. The extension
+clears local tokens on 200 or client authentication failure (401). Other
+failures keep the connection for another disconnect attempt.
+HTTPS clients verify certificates and require TLS 1.2 or newer.
 Redirects never receive tokens.
 
 ## SDK calls used by the extension
 
 Paths below are relative to `https://api.assinafy.com.br/v1`.
 Resource JSON responses have the wire shape
-`{"status":200,"message":null,"data":VALUE}`. The SDK unwraps `data`;
+`{"status":200,"message":"","data":VALUE}`. The SDK unwraps `data`;
 paginated lists become `{"data":[...],"meta":{...}}` using response headers.
-Errors use the same envelope with `data: null` and raise `ApiError`.
+Errors raise `ApiError`. Use its `code` and `errors` fields for recovery.
+A field error can include the following details.
+
+```json
+{
+  "status": 400,
+  "message": "Invalid request",
+  "data": null,
+  "errors": [{"field": "value", "code": "Invalid", "message": "Invalid value"}]
+}
+```
+
+A conflict such as
+`{"status":409,"code":"ContractChanged","message":"Contract changed","data":null}`
+requires a new read. For 403, reconnect on `InsufficientScope`, check the plan
+on `PlanRestricted` and reduce the signer count on `FreePlanSignerLimit`.
+On 429, wait for the number of seconds in `Retry-After` before trying again.
 
 | SDK method | Request | SDK return |
 | --- | --- | --- |
 | `accounts.list()` | `GET /accounts`; no body | List of Account objects; exactly one required for OAuth. |
 | `documents.list(params)` | `GET /accounts/{accountId}/documents?page=1&per-page=20&search=TERM&sort=-updated_at`; no body | `{"data":[Document],"meta":{"current_page":1,"per_page":20,"total":1,"last_page":1}}`. |
-| `documents.get(id)` | `GET /documents/{id}`; no body | Document, including its assignment and signers when present. |
+| `documents.get(id, expand="envelope")` | `GET /documents/{id}?expand=envelope` with no body | Document including assignment, signers and the envelope name and ID when present. |
+| `documents.notification_history(id)` | `GET /documents/{id}/notification-history` with no body | Array of signer histories with delivery and opening times, or `[]` before assignment. |
 | `documents.upload(source)` | `POST /accounts/{accountId}/documents`; multipart `file` containing PDF bytes and filename | Document; its ID is saved immediately. |
 | `documents.wait_until_ready(id, timeout=90, poll_interval=2)` | Repeated document GET requests | Document when processing finishes; raises on terminal failure or timeout. |
 | `assignments.estimate_cost(id, payload)` | `POST /documents/{id}/assignments/estimate-cost`; pricing JSON below | CostEstimate below; creates no invitation. |
-| `signers.find_by_email(email)` | Paged `GET /accounts/{accountId}/signers?search=EMAIL&per-page=100&page=1`; no body | Exact case-insensitive Signer match, or `None`. |
+| `signers.find_by_email(email)` | Paged `GET /accounts/{accountId}/signers?search=EMAIL&per-page=50&page=1`; no body | Exact case-insensitive Signer match, or `None`. |
 | `signers.create(payload)` | `POST /accounts/{accountId}/signers`; contact JSON below | Signer below. |
 | `signers.update(id, payload)` | `PUT /accounts/{accountId}/signers/{id}`; only missing `government_id` and/or `whatsapp_phone_number` | Updated Signer. Existing conflicting details stop the send. |
 | `assignments.create(id, payload)` | `POST /documents/{id}/assignments`; assignment JSON below | Assignment below; sends invitations and can consume credits. |
@@ -124,7 +183,7 @@ Errors use the same envelope with `data: null` and raise `ApiError`.
 | `assignments.resend_notification(doc, assignment, signer)` | `PUT /documents/{doc}/assignments/{assignment}/signers/{signer}/resend`; no body | `{"is_sent":true,"document_id":"document-id","signer_id":"signer-id"}`. Uses the assignment's existing channel. |
 | `documents.download(id, artifact)` | `GET /documents/{id}/download/{artifact}`; no body | Raw bytes: PDF, or ZIP for `bundle`. |
 | `documents.statuses()` | `GET /documents/statuses`; no body | List of `{"code":"metadata_ready","deletable":true}`. |
-| `documents.delete(id)` | `DELETE /documents/{id}`; no body | Wire `data: []`, SDK `None`; allowed only when the current status is deletable. |
+| `documents.delete(id, unassigned_only=...)` | `DELETE /documents/{id}?unassigned_only=true` for unsent uploads, `false` for a confirmed assignment. No body. | Wire `data: []`, SDK `None`. Requires a deletable status. |
 
 The complete resource schemas, including optional fields, are published under
 Account, Document, Assignment, AssignmentSigner, Signer and CostEstimate in
@@ -161,13 +220,12 @@ phone fields entered by the user:
   "full_name": "Example Signer",
   "email": "signer@example.invalid",
   "whatsapp_phone_number": "+15555550100",
-  "government_id": "00000000000"
+  "government_id": "10000098744"
 }
 ```
 
-The address and phone above are examples. The zero CPF demonstrates field
-shape only; production identity verification requires a valid CPF/CNPJ.
-A Signer response contains:
+The contact values illustrate the request format. Use the actual signer's
+details with their permission. The API returns a Signer object.
 
 ```json
 {
@@ -176,12 +234,19 @@ A Signer response contains:
   "full_name": "Example Signer",
   "email": "signer@example.invalid",
   "whatsapp_phone_number": "+15555550100",
-  "government_id": "00000000000",
-  "has_accepted_terms": false
+  "government_id": "10000098744",
+  "has_accepted_terms": false,
+  "language": "pt-BR"
 }
 ```
 
-A Document response contains:
+A contact update can send just `{"whatsapp_phone_number":"+15555550100"}`.
+Creation and update return the same Signer shape. Check the returned name,
+email, normalized identity and phone against the confirmed values before
+creating the assignment. An update must retain the contact ID. If this check
+fails, the contact may have been saved but no assignment is submitted.
+
+A single-document read with envelope expansion returns the following shape.
 
 ```json
 {
@@ -189,6 +254,11 @@ A Document response contains:
   "id": "document-id",
   "account_id": "account-id",
   "template_id": null,
+  "team_id": null,
+  "envelope": null,
+  "has_contract": false,
+  "verification_code": null,
+  "verification_url": null,
   "name": "contract.pdf",
   "status": "metadata_ready",
   "artifacts": {"original": "https://api.assinafy.com.br/v1/documents/document-id/download/original"},
@@ -204,7 +274,11 @@ A Document response contains:
 }
 ```
 
-Processing populates `pages`; an assignment populates `assignment`. Downloads
+Upload omits `assignment` and `envelope`. A document inside an envelope
+returns `"envelope":{"id":"envelope-id","name":"Example envelope"}` on
+the expanded read. An absent `has_contract` is unknown. A processed page
+has the shape `{"id":"page-id","number":1,"width":1275,"height":1651,"download_url":"PAGE_URL"}`.
+An assignment populates `assignment`. Downloads
 use the SDK's authenticated download endpoint rather than following returned
 artifact URLs. Workspace ownership is checked before document operations.
 
@@ -230,7 +304,7 @@ Pricing request:
 }
 ```
 
-CostEstimate response:
+Here the CostEstimate blocks the send because the credit balance is too low.
 
 ```json
 {
@@ -241,35 +315,48 @@ CostEstimate response:
   "total_credits": 0.45,
   "breakdown": [{"code": "NotificationWhatsapp", "name": "Whatsapp Notification", "quantity": 1, "unit_cost": 0.45, "cost": 0.45}],
   "document_balance": 10,
-  "credit_balance": 10,
-  "has_sufficient_resources": true,
-  "blocking_reason": null,
-  "message": null
+  "credit_balance": 0,
+  "has_sufficient_resources": false,
+  "blocking_reason": "InsufficientCredits",
+  "message": "Insufficient credits"
 }
 ```
 
 Treat the returned balance and breakdown as authoritative. An estimate does
 not reserve credits or enable a plan feature. The create endpoint revalidates
 both. A false `has_sufficient_resources` stops invitation creation.
+Require a finite, nonnegative `total_credits` before confirmation. The
+`credits` subtotal excludes any extra document charge. The confirmed
+`total_credits` always becomes `max_total_credits`, including zero.
 
-Assignment creation sends:
+After funding the workspace, request another estimate. A successful estimate
+can return `blocking_reason: null` and `message: null`. If it reports
+`has_sufficient_resources: true` and the user confirms a new total of 0.45,
+send the following assignment.
 
 ```json
 {
   "method": "virtual",
   "signers": [{"id": "signer-id", "step": 1, "verification_method": "Whatsapp", "notification_methods": ["Whatsapp"]}],
   "message": "Please sign the document.",
+  "max_total_credits": 0.45,
   "expires_at": "2030-12-31T23:59:00Z"
 }
 ```
 
 `expires_at` is omitted when unset; otherwise it must be an RFC 3339 timestamp
-at least one hour in the future. An Assignment response contains:
+at least one hour in the future and at most `2106-02-07T06:28:15Z` after
+applying the offset. The extension accepts 1–100 signers and a message up
+to 2,000 characters. It leaves automatic reminders off. An assignment can
+succeed even when delivery fails. The following example shows a successful
+request for a WhatsApp invitation.
 
 ```json
 {
   "resource": "assignment",
   "id": "assignment-id",
+  "document_id": "document-id",
+  "created_at": "2026-10-01T12:00:00Z",
   "sender_email": "sender@example.invalid",
   "method": "virtual",
   "expires_at": "2030-12-31T23:59:00Z",
@@ -282,16 +369,15 @@ at least one hour in the future. An Assignment response contains:
     "whatsapp_phone_number": "+15555550100",
     "government_id": null,
     "has_accepted_terms": false,
+    "language": "pt-BR",
     "verification_method": "Whatsapp",
     "notification_methods": ["Whatsapp"],
     "step": 1,
     "notified": true,
     "completed": false,
-    "identity_verification_status": null,
     "notification_history": [{
       "event": "signature_request",
       "status": "sent",
-      "error_code": null,
       "error_message": null,
       "sent_at": "2026-10-01T12:00:00Z",
       "failed_at": null
@@ -300,13 +386,49 @@ at least one hour in the future. An Assignment response contains:
   "copy_receivers": [],
   "items": [],
   "summary": {"signer_count": 1, "completed_count": 0, "signers": []},
-  "signing_urls": [{"signer_id": "signer-id", "url": "https://api.assinafy.com.br/v1/sign/document-id"}]
+  "signing_urls": [{"signer_id": "signer-id", "url": null, "embedded": false}]
 }
 ```
 
-Some fields are context-dependent or nullable; the live schemas describe
-availability. Failed notification history entries use `status: "failed"`,
+A signer may have no language preference or identity check. In that case
+`language` and `identity_verification_status` can be null. A successful
+notification can have a null `error_code`. Failed notification history entries use `status: "failed"`,
 `failed_at`, `error_code` and `error_message`.
+
+The notification dialog reads the dedicated history endpoint with
+`documents:read` and selects the row by `signer_id`. An example response is
+
+```json
+{
+  "status": 200,
+  "message": "",
+  "data": [{
+    "signer_id": "signer-id",
+    "notification_history": [{
+      "event": "signature_request",
+      "status": "opened",
+      "error_message": null,
+      "sent_at": "2026-10-01T12:00:00Z",
+      "delivered_at": "2026-10-01T12:00:05Z",
+      "opened_at": "2026-10-01T12:30:00Z",
+      "failed_at": null
+    }, {
+      "event": "signature_request",
+      "status": "failed",
+      "error_code": "NotOnWhatsapp",
+      "error_message": "This number is not on WhatsApp.",
+      "sent_at": null,
+      "delivered_at": null,
+      "opened_at": null,
+      "failed_at": "2026-09-30T12:00:00Z"
+    }]
+  }]
+}
+```
+
+Each entry reports `sent`, `delivered`, `opened` or `failed`. Times can be
+null. Mail clients and scanners can trigger opens, and recipients can disable
+read receipts. Never infer signature or identity from a delivery event.
 
 The owner can inspect delivery history and explicitly resend. Later steps are
 notified only after every signer in the previous step finishes. Biometric
@@ -328,6 +450,10 @@ Resend pricing is distinct from assignment pricing:
 The dialog requires a returned single Email or Whatsapp channel and
 `has_sufficient_credits: true`, displays `total`, then
 performs the confirmed `PUT` resend. The API rechecks the current balance.
+The estimate checks neither the deadline nor reminder limits. The document
+must still be pending signature and the signer incomplete. Allow at least
+two minutes between reminders and at most ten in 24 hours per signer.
+Documents in one envelope share the limit with envelope reminders.
 
 Identity preflight checks both CPF check digits and numeric/alphanumeric CNPJ
 check digits. The algorithms follow the official
@@ -524,14 +650,21 @@ polls on demand and registers no webhook or background scheduler.
    never retry after network errors. A definite 401 permits one refresh and
    retry, with scopes checked again before the operation.
 6. Resume an unassigned upload by reviewing its original PDF and estimating
-   again. Never upload a second copy automatically.
+   again. `unassigned_document` checks for an existing assignment before
+   preview, pricing and submission. Never upload a second copy automatically.
 7. Download original, certificated, certificate-page, PAdES or bundle to a new
    filename. Existing local files are preserved. Delete requires native user
-   confirmation and the API's current `deletable` status.
+   confirmation and the API's current `deletable` status. Recheck the assignment
+   ID before deletion. For an unsent upload, `unassigned_only=true` also
+   checks atomically on the server. A new assignment returns
+   `409/DocumentAssigned` and preserves the document. Scheduled sends still
+   waiting to run are unassigned and fail if the document is deleted.
+   Deleting a document in `pending_signature` or `pending_identity_review`
+   cancels the request and notifies the signers and owner.
 
 ## Envelopes and embedded signing
 
-These API resources are included in SDK 2.4.0. The four native commands manage
+These API resources are included in SDK 2.6.0. The four native commands manage
 individual documents and contracts; envelope management stays in the Assinafy
 application. Documents inside envelopes retain their assignments, artifacts and
 contract terms. `409/EnvelopeOpen` prevents individual deletion while their
@@ -571,7 +704,19 @@ A successful response has this shape (additional fields are retained):
   "name": "Example envelope",
   "message": "Please review these documents.",
   "created_at": "2026-11-24T12:00:00Z",
-  "documents": [{"id": "document-one", "position": 1, "name": "Example.pdf", "status": "pending_signature", "signers": [], "artifacts": {}}],
+  "team_id": null,
+  "documents": [
+    {
+      "id": "document-one", "position": 1, "name": "Example.pdf",
+      "status": "pending_signature", "artifacts": {"original": "ORIGINAL_URL"},
+      "signers": [{"id": "signer-id", "full_name": "Example Signer", "email": "signer@example.invalid", "whatsapp_phone_number": null, "completed": false, "signed_at": null}]
+    },
+    {
+      "id": "document-two", "position": 2, "name": "Annex.pdf",
+      "status": "pending_signature", "artifacts": {"original": "ORIGINAL_URL"},
+      "signers": [{"id": "signer-id", "full_name": "Example Signer", "email": "signer@example.invalid", "whatsapp_phone_number": null, "completed": false, "signed_at": null}]
+    }
+  ],
   "counts": {"pending_signature": 2},
   "signing_urls": [{"signer_id": "signer-id", "url": "SIGNING_URL", "embedded": false}]
 }
@@ -586,31 +731,83 @@ Signatures and downloads remain per document; signing URLs are credentials.
 Creation, estimate and add-document require the Envelopes plan feature.
 OAuth reads use `documents:read`, writes `documents:write`.
 
-`update(id, {"name":"New name","message":null,"document_ids":[...]})` PATCHes
-an envelope without sending invitations. `add_document(id, document)` POSTs to
-`/{id}/documents` and notifies its signers. `remove_document(id, document_id)`
-DELETEs that relation, cancelling the open document and notifying its people.
-`cancel(id)` PUTs to `/{id}/cancel` and returns per-document results, preserving
-completed signatures. `delete(id)` DELETEs only a closed envelope and preserves
-its documents. `resend_notification(id, signer_id)` PUTs to
-`/{id}/signers/{signer_id}/resend`. All notification/cancellation/deletion
-operations require explicit user confirmation. Full payload and response
-contracts are in the SDK resource docstrings and live reference.
+All documents must share a team or all have no team. Members outside a
+document's visibility receive 404. Up to 60 documents can pass through an
+envelope over its lifetime, including removed documents. New documents can
+only use existing envelope signers. Confirm every operation that notifies
+recipients, cancels requests, changes visibility or deletes data.
 
-Embed is a backend/web integration: OAuth application tokens cannot mint
-sessions or manage embed origins. Never add an API key to the extension to
-bypass this boundary. A backend registers exact HTTPS origins through
-`accounts.list_embed_origins/add_embed_origin/update_embed_origin/delete_embed_origin`.
-Creation sends `{"origin":"https://app.example.invalid"}` and returns an origin
-object with `id`, `origin` and `created_at`. Mark compatible Email
-or Whatsapp signers `embedded:true` during assignment/envelope creation.
-Then `assignments.create_embed_session(document_id, assignment_id, signer_id)`
-POSTs without a body to the signer's `/embed-sessions` route and returns
-`{"url":"SINGLE_USE_URL","expires_at":"RFC3339_TIMESTAMP"}`.
-Load it inside the registered origin within five minutes using the official
-Embed SDK. Each opening needs a new token; never log the URL. Browser events
-must be checked against document status on the backend before taking action.
-Certificate and biometric signers use the hosted signing flow.
+The following paths start at `/accounts/{accountId}/envelopes/{id}`.
+The SDK returns the envelope shown above for each change unless indicated.
+
+| SDK method | HTTP request and body | Effect or result |
+| --- | --- | --- |
+| `update` | `PATCH` the envelope with `{"name":"New name","message":null,"document_ids":["document-two","document-one"]}` | Sends no invitations. Include every current ID when reordering. |
+| `add_document` | `POST /documents` with `{"id":"annex","method":"virtual","signer_ids":["signer-id"],"max_total_credits":0}` | Sends an updated invitation. Only certificate signatures can add a charge. |
+| `remove_document` | `DELETE /documents/{documentId}` without a body | Cancels that open document and notifies its recipients. |
+| `move_to_team` | `PUT /team` with `{"team_id":"team-id"}` | Moves every document. Only an owner can send `{"team_id":null}` to restore workspace visibility. |
+| `estimate_resend_cost` | `POST /signers/{signerId}/estimate-resend-cost` without a body | ResendCostEstimate as above. One reminder covers the envelope. |
+| `resend_notification` | `PUT /signers/{signerId}/resend` without a body | `{"is_sent":true,"envelope_id":"envelope-id","signer_id":"signer-id"}`. |
+| `cancel` | `PUT /cancel` without a body | `[{"id":"document-one","status":"rejected_by_user","cancelled":true},{"id":"document-two","status":"certificated","cancelled":false}]`. Completed signatures remain. |
+| `delete` | `DELETE` the closed envelope without a body | SDK returns `None`. Documents remain available. |
+
+`GET /activities?page=1&per-page=20&sort=-id` returns the usual pagination
+headers and an array of activity records such as
+`{"id":1,"event":"signer_signed_document","message":"Signed","payload":{},"origin":null,"created_at":"2026-11-24T12:30:00Z","document_id":"document-one","document_name":"Example.pdf"}`.
+`GET /download/{artifactName}` returns a ZIP of available files in envelope
+order or 404 when none are available. Both requests have no body.
+
+### Embedded signing in a web application
+
+Only an eligible backend can register origins and mint sessions. OAuth
+application tokens cannot do either. Keep API keys out of the extension.
+Use the workspace's `/accounts/{accountId}/embed-origins` collection.
+
+| SDK method | HTTP request | Unwrapped response |
+| --- | --- | --- |
+| `accounts.list_embed_origins` | GET collection, no body | Array of origin objects, oldest first. |
+| `accounts.add_embed_origin` | POST collection with `{"origin":"https://app.example.invalid"}` | `{"id":"origin-id","origin":"https://app.example.invalid","created_at":"2026-11-24T12:00:00Z"}`. |
+| `accounts.update_embed_origin` | PUT `/{originId}` with `{"origin":"https://new.example.invalid"}` | Same object with the replacement origin and original ID. |
+| `accounts.delete_embed_origin` | DELETE `/{originId}`, no body | Wire `data: []`, SDK `None`. Removing the last origin prevents new sessions. |
+
+Register up to ten exact origins. Use HTTPS without a path, wildcard, query
+or fragment. For each compatible signer, include the following descriptor
+in the assignment or envelope request.
+
+```json
+{"id":"signer-id","verification_method":"Email","notification_methods":["Email"],"embedded":true}
+```
+
+Email and Whatsapp are supported. Certificate and biometric verification
+use the hosted flow. The invitation normally carries a code and the signing
+URL entry is `{"signer_id":"signer-id","url":null,"embedded":true}`.
+
+Call `assignments.create_embed_session(document_id, assignment_id, signer_id)`
+for each opening. It sends a bodyless
+`POST /documents/{documentId}/assignments/{assignmentId}/signers/{signerId}/embed-sessions`
+and returns `{"url":"SINGLE_USE_URL","expires_at":"2030-01-01T12:05:00Z"}`.
+Load that URL in the official Embed SDK on the registered origin within
+five minutes. The limit is 30 sessions per signer per hour.
+
+The hosted page consumes the URL token once. Its exchange uses
+`POST /embed/sessions/{token}/exchange`, no workspace credentials, and
+optionally `{"parent_origin":"https://app.example.invalid"}`. The unwrapped
+response has this shape.
+
+```json
+{
+  "document_id": "document-one",
+  "signer_id": "signer-id",
+  "signer_access_code": "ONE_TIME_ACCESS_CODE",
+  "verification_method": "Email",
+  "embed_origins": ["https://app.example.invalid"]
+}
+```
+
+Never log the URL or persist the code in browser storage. A failed exchange
+can consume the token. Mint a new session for another opening. Verify the
+frame source and origin and confirm the outcome through a document read
+or a verified webhook before acting on a browser event.
 
 ## Signed webhooks
 
@@ -638,9 +835,14 @@ endpoint. Creation accepts `url`, `email`, `events`, `name`, `is_active` and
 
 The endpoint response contains those fields, `id`, `created_at`, `updated_at`,
 and the creation-time `secret` when signing is enabled. Store that secret
-securely on the receiving server. OAuth cannot retrieve or rotate it through
-the secret endpoints; if lost, recreate the endpoint. API-key integrations
-can use `get_endpoint_secret` and `rotate_endpoint_secret`.
+securely on the receiving server. An OAuth application cannot read an existing
+secret. With `webhooks:write` a server can use `rotate_endpoint_secret_details`
+to POST `{"keep_previous":true}` to
+`/accounts/{accountId}/webhooks/endpoints/{endpointId}/secret/rotate`.
+The SDK returns `{"secret":"NEW_SECRET","previous_secret_expires_at":"2030-01-02T12:00:00Z"}`.
+The previous key also signs for 24 hours or until another rotation. Without a
+body the old key stops immediately and the response contains only `secret`.
+The extension requests no such permission.
 
 Signed deliveries use Standard Webhooks. Verify the unmodified raw body and
 the `webhook-id`, `webhook-timestamp`, `webhook-signature` headers with the
@@ -652,9 +854,12 @@ Deduplicate by `webhook-id` after verification and before side effects.
 
 The event body has `id`, `event`, `message`, `payload`, `origin`, `created_at`,
 `subject`, `object`, `account_id`. Subject/object are polymorphic resources.
-Return 2xx after durable acceptance; deliveries have an initial attempt plus
-one retry after three seconds. Each endpoint has an independent circuit
-breaker after ten failed events. Use dispatch history to diagnose failures.
+Return 2xx after durable acceptance. Connection failures, timeouts, 408,
+429 and 5xx can trigger up to six attempts in total, about ten minutes
+apart. Other statuses are final. Ten consecutive failures pause that
+endpoint. Probes use the oldest missed event after 3, 15 and 60 minutes,
+then every six hours. Success resumes delivery in order. Dispatch history
+lasts seven days and includes `will_retry`.
 
 ## Development and packaging
 

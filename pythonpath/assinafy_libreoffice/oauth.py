@@ -86,8 +86,10 @@ class OAuth:
         }
         if (
             any(data.get(k) != v for k, v in expected.items())
-            or "S256" not in data.get("code_challenge_methods_supported", [])
-            or "none" not in data.get("token_endpoint_auth_methods_supported", [])
+            or not isinstance(data.get("code_challenge_methods_supported"), list)
+            or "S256" not in data["code_challenge_methods_supported"]
+            or not isinstance(data.get("token_endpoint_auth_methods_supported"), list)
+            or "none" not in data["token_endpoint_auth_methods_supported"]
         ):
             raise ConnectionError("Metadados OAuth incompatíveis com o ambiente configurado.")
         self.metadata = data

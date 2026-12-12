@@ -97,6 +97,8 @@ def test_deployment_rejects_other_environments(tmp_path):
 def test_issuer_or_token_host_mismatch_rejected():
     for key, value in (
         ("issuer", "https://other.invalid"),
+        ("code_challenge_methods_supported", "S256"),
+        ("token_endpoint_auth_methods_supported", "none"),
         ("token_endpoint", "https://other.invalid/token"),
     ):
         data = {**metadata(), key: value}

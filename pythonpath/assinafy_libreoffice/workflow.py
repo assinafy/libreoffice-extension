@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from assinafy import ApiError, AssinafyClient, AssinafyError, ValidationError
-from assinafy.utils import validate_datetime, validate_email, validate_signer_methods
+from assinafy.utils import (
+    validate_credit_ceiling,
+    validate_datetime,
+    validate_email,
+    validate_signer_methods,
+)
 
 from .oauth import UNSENT, ConnectionError
 from .validation import validate_taxpayer_id
@@ -54,10 +59,36 @@ class Recipient:
             raise ValueError("A etapa de assinatura deve ser um inteiro positivo.")
         if not isinstance(self.government_id, str) or len(self.government_id) > 32:
             raise ValueError("CPF/CNPJ inválido.")
-        if self.verification_method in {"DigitalCertificate", "IdDocumentFaceMatchBasic"}:
+        if self.government_id or self.verification_method in {
+            "DigitalCertificate", "IdDocumentFaceMatchBasic"
+        }:
             validate_taxpayer_id(
                 self.government_id, cpf_only=self.verification_method == "IdDocumentFaceMatchBasic"
             )
+
+    def contact_changes(self, signer=None):
+        """Create a contact or fill only missing details, refusing conflicting values."""
+        if signer is None:
+            missing = {"full_name": self.full_name.strip(), "email": self.email}
+            signer = {}
+        else:
+            missing = {}
+            if (signer.get("full_name") or "").strip() != self.full_name.strip():
+                raise ValueError("O contato tem outro nome. Corrija-o na Assinafy.")
+            if (signer.get("email") or "").casefold() != self.email.casefold():
+                raise ValueError("O contato tem outro e-mail. Corrija-o na Assinafy.")
+        for key in ("government_id", "whatsapp_phone_number"):
+            value = getattr(self, key)
+            if not value:
+                continue
+            previous = signer.get(key)
+            if not previous:
+                missing[key] = value
+            elif re.sub(r"[.\-/\s]", "", previous).upper() != re.sub(
+                r"[.\-/\s]", "", value
+            ).upper():
+                raise ValueError("O contato tem outro CPF/CNPJ ou WhatsApp. Corrija-o na Assinafy.")
+        return missing
 
     def pricing(self):
         channel = self.notification_method or (
@@ -75,10 +106,12 @@ def validate_request(recipients, message="", expires_at=None):
         validate_datetime(expires_at, "expires_at", allow_none=True)
     except ValidationError as exc:
         raise ValueError("Informe uma expiração ISO 8601 com fuso horário.") from exc
-    if expires_at and datetime.fromisoformat(
-        expires_at[:-1] + "+00:00" if expires_at[-1] in "Zz" else expires_at
-    ) < datetime.now(UTC) + timedelta(hours=1):
-        raise ValueError("A expiração deve estar pelo menos uma hora no futuro.")
+    if expires_at:
+        expiration = datetime.fromisoformat(expires_at.replace("z", "Z"))
+        if expiration < datetime.now(UTC) + timedelta(hours=1):
+            raise ValueError("A expiração deve estar pelo menos uma hora no futuro.")
+        if expiration > datetime.fromisoformat("2106-02-07T06:28:15Z"):
+            raise ValueError("A expiração não pode ultrapassar 2106-02-07T06:28:15Z.")
     emails = set()
     for recipient in recipients:
         recipient.validate()
@@ -94,6 +127,17 @@ def validate_request(recipients, message="", expires_at=None):
     steps = {recipient.step for recipient in recipients}
     if steps != set(range(1, len(steps) + 1)):
         raise ValueError("As etapas devem começar em 1 e seguir sem intervalos: 1, 2, 3…")
+
+
+def validate_cost(cost):
+    """Require a concrete estimate before confirmation, including a zero price."""
+    try:
+        validate_credit_ceiling(cost)
+    except ValidationError as exc:
+        raise ValueError("O custo retornado é inválido. Consulte novamente.") from exc
+    if cost is None:
+        raise ValueError("A API não informou o custo. Consulte novamente.")
+    return cost
 
 
 def validate_pdf(data, *, upload=True):
@@ -119,25 +163,33 @@ def error_message(error):
             "Verifique a rede e tente novamente."
         )
     if isinstance(error, ApiError):
-        code = error.response_data.get("code") if isinstance(error.response_data, dict) else None
+        code = error.code
         if error.status_code == 409:
             return {
                 "ContractChanged": "O contrato mudou. Atualize e confirme novamente.",
+                "DocumentAssigned": "O documento recebeu um envio. Atualize antes de excluir.",
                 "EnvelopeOpen": "O envelope ainda está aberto. Consulte-o antes de excluir.",
                 "DocumentNotReady": "O documento não permite esta operação. Atualize seu status.",
                 "CreditCeilingExceeded": "O custo aumentou. Consulte o custo e confirme novamente.",
             }.get(code, "O recurso mudou. Atualize seu status e confirme novamente.")
-        if error.status_code == 400 and isinstance(error.response_data, dict):
-            problems = error.response_data.get("errors")
-            if isinstance(problems, list) and problems:
-                return "Confira os dados:\n" + "\n".join(
-                    f"{item.get('field', '')}: {item.get('message') or item.get('code', '')}"
-                    for item in problems if isinstance(item, dict)
-                )
+        if error.status_code == 400 and error.errors:
+            return "Confira os dados:\n" + "\n".join(
+                f"{item.get('field') or 'Pedido'}: {item.get('message') or item.get('code', '')}"
+                for item in error.errors
+            )
+        if error.status_code == 400 and code == "InvalidEmail":
+            return "A Assinafy não conseguiu entregar mensagens a esse e-mail. Confira o endereço."
+        if error.status_code == 403:
+            return {
+                "InsufficientScope": "Reconecte a conta e autorize as permissões solicitadas.",
+                "PlanRestricted": "O plano do workspace não inclui o recurso solicitado.",
+                "FreePlanSignerLimit": "O envio excede o limite de signatários do plano gratuito.",
+            }.get(code, "Operação não autorizada. Confira o workspace, as permissões e o plano.")
+        if error.status_code == 429 and error.retry_after is not None:
+            return f"Limite de requisições atingido. Aguarde {error.retry_after} segundos."
         return {
             400: "Dados recusados. Confira destinatários, documento e permissões do plano.",
             401: "Sua autorização expirou. Reconecte a conta.",
-            403: "Operação não autorizada. Confira o workspace, as permissões e o plano.",
             404: "O documento ou recurso não está disponível.",
             429: "Limite de requisições atingido. Aguarde e tente novamente.",
         }.get(
@@ -206,7 +258,7 @@ class Workflow:
 
     def document(self, document_id):
         def get(client):
-            doc = client.documents.get(document_id)
+            doc = client.documents.get(document_id, expand="envelope")
             if doc.get("account_id") != self.account["id"]:
                 raise ConnectionError("O documento não pertence ao workspace conectado.")
             return doc
@@ -244,9 +296,17 @@ class Workflow:
             "estimate": estimate,
         }
 
+    def unassigned_document(self, document_id):
+        doc = self.document(document_id)
+        if doc.get("assignment"):
+            raise ValueError(
+                "Este documento já tem um envio. Atualize o status antes de continuar."
+            )
+        return doc
+
     def estimate(self, document_id, recipients):
         validate_request(recipients)
-        self.document(document_id)
+        self.unassigned_document(document_id)
         return self.call(
             lambda c: c.assignments.estimate_cost(
                 document_id,
@@ -258,64 +318,37 @@ class Workflow:
             write=True,
         )
 
-    def send(self, document_id, recipients, message="", expires_at=None, *, max_total_credits=None):
+    def _resolve_signer(self, recipient):
+        signer = self.call(lambda c: c.signers.find_by_email(recipient.email))
+        if signer:
+            signer_id = require_id(signer)
+            missing = recipient.contact_changes(signer)
+            if not missing:
+                return signer_id
+            signer = self.call(lambda c: c.signers.update(signer_id, missing), write=True)
+            if require_id(signer) != signer_id:
+                raise ValueError("O contato mudou. Atualize e confirme novamente.")
+        else:
+            contact = recipient.contact_changes()
+            signer = self.call(lambda c: c.signers.create(contact), write=True)
+        if recipient.contact_changes(signer):
+            raise ValueError("O contato não contém os dados confirmados. Confira na Assinafy.")
+        return require_id(signer)
+
+    def send(self, document_id, recipients, message="", expires_at=None, *, max_total_credits):
+        validate_cost(max_total_credits)
         validate_request(recipients, message, expires_at)
-        doc = self.document(document_id)
-        if doc.get("assignment"):
-            raise ValueError(
-                "Este documento já tem um envio. Atualize o status antes de continuar."
-            )
+        self.unassigned_document(document_id)
         self._record(document_id, "sending")
         try:
-            signers = []
-            for recipient in recipients:
-                details = {
-                    key: value for key, value in {
-                        "government_id": recipient.government_id,
-                        "whatsapp_phone_number": recipient.whatsapp_phone_number,
-                    }.items() if value
-                }
-                existing = self.call(lambda c, r=recipient: c.signers.find_by_email(r.email))
-                if existing:
-                    if existing.get("full_name", "").strip() != recipient.full_name.strip():
-                        raise ValueError(
-                            "O contato existente tem outro nome. Corrija-o na Assinafy."
-                        )
-                    for key, value in details.items():
-                        previous = existing.get(key)
-                        if previous and re.sub(r"[.\-/\s]", "", previous).upper() != re.sub(
-                            r"[.\-/\s]", "", value
-                        ).upper():
-                            raise ValueError(
-                                "O contato existente tem outro CPF/CNPJ ou WhatsApp. "
-                                "Corrija-o na Assinafy."
-                            )
-                    missing = {k: v for k, v in details.items() if not existing.get(k)}
-                    signer = existing
-                    if missing:
-                        signer_id = require_id(existing)
-                        signer = self.call(
-                            lambda c, sid=signer_id, data=missing: c.signers.update(
-                                sid, data
-                            ),
-                            write=True,
-                        )
-                else:
-                    signer = self.call(
-                        lambda c, r=recipient, data=details: c.signers.create(
-                            {
-                                "full_name": r.full_name.strip(),
-                                "email": r.email.strip(),
-                                **data,
-                            }
-                        ),
-                        write=True,
-                    )
-                signer_id = require_id(signer)
-                signers.append({"id": signer_id, "step": recipient.step, **recipient.pricing()})
-            payload = {"method": "virtual", "signers": signers, "message": message}
-            if max_total_credits is not None:
-                payload["max_total_credits"] = max_total_credits
+            signers = [
+                {"id": self._resolve_signer(r), "step": r.step, **r.pricing()}
+                for r in recipients
+            ]
+            payload = {
+                "method": "virtual", "signers": signers, "message": message,
+                "max_total_credits": max_total_credits,
+            }
             if expires_at:
                 payload["expires_at"] = expires_at
             validate_request(recipients, message, expires_at)
@@ -342,7 +375,17 @@ class Workflow:
             validate_pdf(data, upload=False)
         return data
 
+    def notification_history(self, document_id, signer_id):
+        """Read delivery timestamps for the selected signer, independent of list order."""
+        self.document(document_id)
+        rows = self.call(lambda c: c.documents.notification_history(document_id))
+        for row in rows:
+            if row["signer_id"] == signer_id:
+                return row["notification_history"]
+        raise ValueError("O signatário não pertence mais a este envio. Atualize o documento.")
+
     def resend(self, document_id, signer_id, *, estimate_only=False, confirmed=None):
+        """Quote the refreshed recipient or resend only to the confirmed destination."""
         doc = self.document(document_id)
         assignment = doc.get("assignment") or {}
         assignment_id = require_id(assignment)
@@ -354,16 +397,23 @@ class Workflow:
         if not estimate_only and (
             confirmed is None or any(
                 signer.get(key) != confirmed.get(key)
-                for key in ("email", "whatsapp_phone_number", "notification_methods")
+                for key in ("id", "email", "whatsapp_phone_number", "notification_methods")
             )
         ):
             raise ValueError("O destinatário mudou. Atualize e confirme o convite novamente.")
+        if signer["notification_methods"] == ["Whatsapp"]:
+            if not signer.get("whatsapp_phone_number"):
+                raise ValueError("Atualize o número de WhatsApp do signatário na Assinafy.")
+        elif not signer.get("email"):
+            raise ValueError("Atualize o e-mail do signatário na Assinafy.")
+        if estimate_only:
+            estimate = self.call(
+                lambda c: c.assignments.estimate_resend_cost(document_id, assignment_id, signer_id),
+                write=True,
+            )
+            return signer, estimate
         return self.call(
-            lambda c: (
-                c.assignments.estimate_resend_cost(document_id, assignment_id, signer_id)
-                if estimate_only
-                else c.assignments.resend_notification(document_id, assignment_id, signer_id)
-            ),
+            lambda c: c.assignments.resend_notification(document_id, assignment_id, signer_id),
             write=True,
         )
 
@@ -379,11 +429,7 @@ class Workflow:
         try:
             return self.call(lambda c: c.contracts.get(document_id))
         except ApiError as exc:
-            if (
-                exc.status_code == 404
-                and isinstance(exc.response_data, dict)
-                and exc.response_data.get("code") == "NoContractTerms"
-            ):
+            if exc.status_code == 404 and exc.code == "NoContractTerms":
                 return None
             raise
 
@@ -399,12 +445,20 @@ class Workflow:
     def terminate_contract(self, document_id, payload):
         return self.call(lambda c: c.contracts.terminate(document_id, payload), write=True)
 
-    def delete(self, document_id):
+    def delete(self, document_id, *, confirmed_assignment=None):
+        """Protect an unsent upload even if it is assigned after the last read."""
         doc = self.document(document_id)
+        assignment = doc.get("assignment")
+        assignment_id = require_id(assignment) if assignment is not None else None
+        if assignment_id != confirmed_assignment:
+            raise ValueError("O envio mudou. Atualize e confirme a exclusão novamente.")
         statuses = self.call(lambda c: c.documents.statuses())
         if not any(
             s.get("code") == doc.get("status") and s.get("deletable") is True for s in statuses
         ):
             raise ValueError("A Assinafy não permite excluir documentos neste status.")
-        self.call(lambda c: c.documents.delete(document_id), write=True)
+        self.call(
+            lambda c: c.documents.delete(document_id, unassigned_only=assignment is None),
+            write=True,
+        )
         self._record(document_id, "deleted")

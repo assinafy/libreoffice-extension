@@ -21,6 +21,14 @@ TERM_FIELDS = (
 RELATIONS = (("amendment", "Aditivo"), ("renewal", "Renovação"), ("termination", "Rescisão"))
 
 
+def contract_timestamp(current):
+    """Never disable optimistic locking on a native edit."""
+    stamp = current.get("updated_at")
+    if not isinstance(stamp, str) or not stamp.strip():
+        raise ValueError("Atualize o contrato antes de confirmar alterações.")
+    return stamp
+
+
 def parse_term(text, kind):
     """Parse a native field; blank means an explicit clear, never an omitted edit."""
     text = text.strip()

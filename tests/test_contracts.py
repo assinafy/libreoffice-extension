@@ -4,7 +4,7 @@ import time
 import httpx
 import pytest
 from assinafy import ApiError, AssinafyError
-from assinafy_libreoffice.contracts import parse_term
+from assinafy_libreoffice.contracts import contract_timestamp, parse_term
 from assinafy_libreoffice.oauth import ConnectionError, OAuth
 from assinafy_libreoffice.validation import validate_taxpayer_id
 from assinafy_libreoffice.workflow import Workflow, error_message
@@ -205,3 +205,10 @@ def test_contract_form_field_parsing(text, kind, expected):
 def test_contract_form_rejects_invalid_fields(text, kind):
     with pytest.raises(ValueError):
         parse_term(text, kind)
+
+
+@pytest.mark.parametrize("record", [{}, {"updated_at": None}, {"updated_at": "  "}])
+def test_native_edits_never_disable_the_timestamp_guard(record):
+    with pytest.raises(ValueError, match="Atualize"):
+        contract_timestamp(record)
+    assert contract_timestamp(TERMS) == STAMP

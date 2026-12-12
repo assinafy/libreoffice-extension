@@ -117,7 +117,7 @@ def check_native(ctx, profile, output):
 
         app.workflow = SimpleNamespace(
             account_info=lambda: account,
-            document=lambda _: {"name": "Test.pdf", "assignment": None},
+            unassigned_document=lambda _: {"name": "Test.pdf", "assignment": None},
             download=lambda *_: original,
             estimate=lambda *_: estimate,
             prepare=prepare,
@@ -171,6 +171,7 @@ def check_native(ctx, profile, output):
         }
         doc = {
             "id": "test-document", "name": "Test PDF", "status": "pending_signature",
+            "envelope": {"id": "envelope1", "name": "Test envelope"},
             "assignment": {"id": "test-assignment", "signers": [signer, {
                 "id": "certificate-signer", "verification_method": "DigitalCertificate",
             }]},
@@ -180,10 +181,22 @@ def check_native(ctx, profile, output):
             if not estimate_only:
                 assert confirmed == signer
             events.append("estimate" if estimate_only else "resend")
-            return {"has_sufficient_credits": True, "total": 0.45}
+            return signer, {"has_sufficient_credits": True, "total": 0.45}
 
-        app.workflow = SimpleNamespace(document=lambda _: doc, resend=resend,
-                                       delete=lambda _: events.append("delete"))
+        def history(document_id, signer_id):
+            assert document_id == doc["id"] and signer_id == signer["id"]
+            return signer["notification_history"] + [{
+                "event": "signature_request", "status": "opened",
+                "delivered_at": "2026-10-02T12:05:00Z", "opened_at": "2026-10-02T12:30:00Z",
+            }]
+
+        def delete(document_id, *, confirmed_assignment):
+            assert document_id == doc["id"] and confirmed_assignment == doc["assignment"]["id"]
+            events.append("delete")
+
+        app.workflow = SimpleNamespace(
+            document=lambda _: doc, resend=resend, delete=delete, notification_history=history,
+        )
         answers = iter((False, True, False, True))
 
         def box(text, query=False, error=False):
@@ -198,6 +211,7 @@ def check_native(ctx, profile, output):
         def execute(dialog):
             if "signers" in dialog.controls:
                 def actions():
+                    assert "Test envelope" in dialog.controls["status"].getModel().Label
                     assert dialog.controls["artifact"].getSelectedItemPos() == 3
                     listing = dialog.controls["signers"]
                     assert "InReview" in listing.getModel().StringItemList[0]
@@ -221,6 +235,8 @@ def check_native(ctx, profile, output):
             assert events == ["estimate", "estimate", "resend", "delete"]
             assert "failed" in messages[0] and "test-delivery-error" in messages[0]
             assert "Test delivery explanation" in messages[0]
+            assert "Entrega: 2026-10-02T12:05:00Z" in messages[0]
+            assert "Abertura: 2026-10-02T12:30:00Z" in messages[0]
             assert all("Whatsapp" in text for text in messages[:3])
             assert all("+15555550100" in text for text in messages[1:3])
             assert all("notifica todos os signatários" in text for text in messages[3:])

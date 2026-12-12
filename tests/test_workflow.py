@@ -45,12 +45,25 @@ def backend(monkeypatch):
         elif path == "accounts/account1/documents":
             data = doc if req.method == "POST" else [doc]
         elif path == "documents/doc1":
+            if "envelope" in doc:
+                assert req.url.params["expand"] == "envelope"
+            if req.method == "DELETE":
+                expected = {"unassigned_only": "false" if doc["assignment"] else "true"}
+                assert dict(req.url.params) == expected
             data = doc
+        elif path == "documents/doc1/notification-history":
+            data = doc["deliveries"]
+        elif path.endswith("/estimate-resend-cost"):
+            data = {"total": 0, "has_sufficient_credits": True}
         elif path.endswith("estimate-cost"):
             data = {"has_sufficient_resources": True, "total_credits": 0}
-        elif path == "accounts/account1/signers":
-            data = signer if req.method == "POST" else doc.get("contacts", [])
-        elif path == "accounts/account1/signers/signer1":
+        elif path == "accounts/account1/signers" and req.method == "GET":
+            data = doc.get("contacts", [])
+        elif (req.method, path) in {
+            ("POST", "accounts/account1/signers"), ("PUT", "accounts/account1/signers/signer1"),
+        }:
+            signer.update(json.loads(req.content))
+            signer.update(doc.get("normalized", {}))
             data = signer
         elif path == "documents/doc1/assignments":
             doc["assignment"] = {"id": "assignment1", "signers": [signer]}
@@ -88,7 +101,7 @@ def test_prepare_and_send_contract(backend):
         body for method, path, body in events if method == "POST" and path.endswith("/documents")
     )
     assert b'name="file"' in upload and PDF in upload
-    workflow.send("doc1", [RECIPIENT], "Test message")
+    workflow.send("doc1", [RECIPIENT], "Test message", max_total_credits=0)
     payload = json.loads(
         next(body for method, path, body in events if path.endswith("/assignments"))
     )
@@ -103,6 +116,7 @@ def test_prepare_and_send_contract(backend):
             }
         ],
         "message": "Test message",
+        "max_total_credits": 0,
     }
     assert records[-1] == ("doc1", "sent")
     assert workflow.download("doc1") == PDF
@@ -148,7 +162,7 @@ def test_invalid_order_fails_before_any_request(backend, steps):
     for action in (
         lambda: workflow.prepare(PDF, "test.pdf", recipients),
         lambda: workflow.estimate("doc1", recipients),
-        lambda: workflow.send("doc1", recipients),
+        lambda: workflow.send("doc1", recipients, max_total_credits=0),
     ):
         with pytest.raises(ValueError, match="etapas"):
             action()
@@ -179,7 +193,7 @@ def test_contact_conflict_remains_actionable(backend):
     workflow, _, _, doc, _ = backend
     doc["contacts"] = [{"id": "signer1", "full_name": "Different Name", "email": CONTACT}]
     with pytest.raises(AssinafyError) as exc:
-        workflow.send("doc1", [RECIPIENT])
+        workflow.send("doc1", [RECIPIENT], max_total_credits=0)
     assert "outro nome" in error_message(exc.value)
 
 
@@ -199,7 +213,7 @@ def test_history_failure_preserves_document_id_without_replaying(backend, status
         if status == "uploaded":
             workflow.prepare(PDF, "test.pdf", [RECIPIENT])
         else:
-            workflow.send("doc1", [RECIPIENT])
+            workflow.send("doc1", [RECIPIENT], max_total_credits=0)
     assert exc.value.context["document_id"] == "doc1"
     assert sum(path == "documents/doc1/assignments" for _, path, _ in events) <= 1
     assert not any(method == "DELETE" for method, _, _ in events)
@@ -223,7 +237,7 @@ def test_ambiguous_send_is_not_replayed(backend):
     workflow, events, records, _, failures = backend
     failures[("POST", "documents/doc1/assignments")] = httpx.ReadTimeout("private details")
     with pytest.raises(AssinafyError) as exc:
-        workflow.send("doc1", [RECIPIENT])
+        workflow.send("doc1", [RECIPIENT], max_total_credits=0)
     assert exc.value.context["document_id"] == "doc1"
     assert records[-1] == ("doc1", "check_status")
     assert sum(path == "documents/doc1/assignments" for _, path, _ in events) == 1
@@ -281,14 +295,17 @@ def test_scope_prevents_writes(backend):
 def test_existing_assignment_and_deletion_status(backend):
     workflow, events, _, doc, _ = backend
     doc["assignment"] = {"id": "existing"}
+    with pytest.raises(ValueError, match="já tem um envio"):
+        workflow.estimate("doc1", [RECIPIENT])
+    assert not any(path.endswith("/estimate-cost") for _, path, _ in events)
     with pytest.raises(ValueError):
-        workflow.send("doc1", [RECIPIENT])
+        workflow.send("doc1", [RECIPIENT], max_total_credits=0)
     doc["status"] = "certificated"
     with pytest.raises(ValueError):
-        workflow.delete("doc1")
+        workflow.delete("doc1", confirmed_assignment="existing")
     assert not any(method == "DELETE" for method, _, _ in events)
     doc["status"] = "metadata_ready"
-    workflow.delete("doc1")
+    workflow.delete("doc1", confirmed_assignment="existing")
     assert any(method == "DELETE" for method, _, _ in events)
 
 
@@ -313,7 +330,7 @@ def test_certificate_creates_identity_before_assignment(backend):
     recipient = replace(
         RECIPIENT, government_id="10000098744", verification_method="DigitalCertificate"
     )
-    workflow.send("doc1", [recipient])
+    workflow.send("doc1", [recipient], max_total_credits=0)
     creation = next(
         json.loads(body)
         for method, path, body in events
@@ -372,7 +389,7 @@ def test_all_signing_and_notification_payloads(backend, method, channel):
         } else "",
     )
     workflow.estimate("doc1", [recipient])
-    workflow.send("doc1", [recipient])
+    workflow.send("doc1", [recipient], max_total_credits=0)
     pricing = {"verification_method": method, "notification_methods": [channel]}
     estimate = next(json.loads(b) for _, p, b in events if p.endswith("estimate-cost"))
     assert estimate == {"method": "virtual", "signers": [pricing]}
@@ -426,7 +443,7 @@ def test_existing_contact_details_are_not_overwritten(backend, field):
         "10000098744" if field == "government_id" else "+15555550100"
     )})
     with pytest.raises(AssinafyError):
-        workflow.send("doc1", [recipient])
+        workflow.send("doc1", [recipient], max_total_credits=0)
     assert not any(m in {"POST", "PUT", "DELETE"} for m, _, _ in events)
 
 
@@ -439,7 +456,7 @@ def test_existing_contact_identity_is_completed_or_reused(backend, existing_id):
     }]
     workflow.send("doc1", [replace(
         RECIPIENT, verification_method="DigitalCertificate", government_id="10000098744"
-    )])
+    )], max_total_credits=0)
     updates = [json.loads(b) for m, _, b in events if m == "PUT"]
     assert updates == ([{"government_id": "10000098744"}] if existing_id is None else [])
     assert not any(m == "POST" and p.endswith("/signers") for m, p, _ in events)
@@ -466,7 +483,7 @@ def test_invalid_identity_fails_before_upload(backend, method, identity):
 ])
 def test_resend_refuses_changed_destination(backend, field, value):
     workflow, events, _, doc, _ = backend
-    workflow.send("doc1", [RECIPIENT])
+    workflow.send("doc1", [RECIPIENT], max_total_credits=0)
     confirmed = dict(doc["assignment"]["signers"][0])
     doc["assignment"]["signers"][0][field] = value
     with pytest.raises(ValueError, match="destinatário mudou"):
@@ -476,7 +493,7 @@ def test_resend_refuses_changed_destination(backend, field, value):
 
 def test_resend_requires_confirmed_destination(backend):
     workflow, events, _, _, _ = backend
-    workflow.send("doc1", [RECIPIENT])
+    workflow.send("doc1", [RECIPIENT], max_total_credits=0)
     with pytest.raises(ValueError, match="destinatário mudou"):
         workflow.resend("doc1", "signer1")
     assert not any(path.endswith("/resend") for _, path, _ in events)
@@ -485,6 +502,7 @@ def test_resend_requires_confirmed_destination(backend):
 @pytest.mark.parametrize("code,expected", [
     ("ContractChanged", "contrato mudou"), ("EnvelopeOpen", "envelope ainda"),
     ("DocumentNotReady", "documento não permite"), ("OtherConflict", "recurso mudou"),
+    ("DocumentAssigned", "recebeu um envio"),
     ("CreditCeilingExceeded", "custo aumentou"),
 ])
 def test_conflicts_explain_the_affected_resource(code, expected):
@@ -506,7 +524,8 @@ def test_expiration_rechecked_after_contact_resolution(backend, monkeypatch):
 
     monkeypatch.setattr("assinafy_libreoffice.workflow.datetime", Clock)
     with pytest.raises(AssinafyError) as exc:
-        workflow.send("doc1", [RECIPIENT], expires_at=(now + timedelta(minutes=61)).isoformat())
+        workflow.send("doc1", [RECIPIENT], max_total_credits=0,
+                      expires_at=(now + timedelta(minutes=61)).isoformat())
     assert "hora" in error_message(exc.value)
     assert not any(path.endswith("/assignments") for _, path, _ in events)
 
@@ -523,10 +542,111 @@ def test_send_caps_spending_at_confirmed_estimate(backend):
 @pytest.mark.parametrize("channels", [None, [], ["SMS"], ["Email", "Whatsapp"]])
 def test_resend_requires_a_known_single_channel(backend, channels):
     workflow, events, _, doc, _ = backend
-    workflow.send("doc1", [RECIPIENT])
+    workflow.send("doc1", [RECIPIENT], max_total_credits=0)
     signer = doc["assignment"]["signers"][0]
     signer["notification_methods"] = channels
     for estimate in (True, False):
         with pytest.raises(ValueError, match="canal do convite"):
             workflow.resend("doc1", "signer1", estimate_only=estimate, confirmed=dict(signer))
     assert not any(path.endswith(("/resend", "/estimate-resend-cost")) for _, path, _ in events)
+
+
+def test_delivery_history_reads_selected_signer_with_read_scope(backend):
+    workflow, events, _, doc, _ = backend
+    workflow.oauth.tokens["scope"] = "documents:read"
+    entry = {"status": "opened", "delivered_at": "2030-01-01T12:00:00Z",
+             "opened_at": "2030-01-01T12:30:00Z"}
+    doc["deliveries"] = [
+        {"signer_id": "other", "notification_history": []},
+        {"signer_id": "signer1", "notification_history": [entry]},
+    ]
+    assert workflow.notification_history("doc1", "signer1") == [entry]
+    assert events[-1] == ("GET", "documents/doc1/notification-history", b"")
+    doc["account_id"] = "other"
+    with pytest.raises(ConnectionError):
+        workflow.notification_history("doc1", "signer1")
+    assert events[-1][1] == "documents/doc1"
+
+
+def test_delete_protects_unsent_document_and_rechecks_assignment(backend):
+    workflow, events, _, doc, _ = backend
+    doc["assignment"] = {"id": "new"}
+    for previous in (None, "different"):
+        with pytest.raises(ValueError, match="mudou"):
+            workflow.delete("doc1", confirmed_assignment=previous)
+    assert not any(m == "DELETE" for m, _, _ in events)
+    doc["assignment"] = None
+    workflow.delete("doc1")
+    assert events[-1][:2] == ("DELETE", "documents/doc1")
+
+
+@pytest.mark.parametrize("cost", [None, False, -1, float("inf"), float("nan")])
+def test_bad_ceiling_never_writes_contacts_or_assignments(backend, cost):
+    workflow, events, records, _, _ = backend
+    with pytest.raises(ValueError, match="custo"):
+        workflow.send("doc1", [RECIPIENT], max_total_credits=cost)
+    assert not events and not records
+
+
+def test_expiration_upper_bound_honors_offset(backend):
+    workflow, events, _, _, _ = backend
+    with pytest.raises(ValueError, match="2106"):
+        workflow.prepare(PDF, "test.pdf", [RECIPIENT], expires_at="2106-02-07T03:28:16-03:00")
+    assert not events
+    validate_request([RECIPIENT], expires_at="2106-02-07T03:28:15-03:00")
+
+
+def test_optional_identity_still_needs_valid_digits(backend):
+    workflow, events, _, _, _ = backend
+    with pytest.raises(ValueError, match="CPF"):
+        workflow.prepare(PDF, "test.pdf", [replace(RECIPIENT, government_id="123")])
+    assert not events
+
+
+def test_resend_estimate_binds_destination_and_rejects_missing_phone(backend):
+    workflow, events, _, doc, _ = backend
+    workflow.send("doc1", [RECIPIENT], max_total_credits=0)
+    signer = doc["assignment"]["signers"][0]
+    confirmed, estimate = workflow.resend("doc1", "signer1", estimate_only=True)
+    assert confirmed == signer and estimate["total"] == 0
+    assert events[-1][1].endswith("/signers/signer1/estimate-resend-cost")
+    signer["notification_methods"] = ["Whatsapp"]
+    with pytest.raises(ValueError, match="WhatsApp"):
+        workflow.resend("doc1", "signer1", estimate_only=True)
+    signer["notification_methods"] = ["Email"]
+    signer["email"] = None
+    with pytest.raises(ValueError, match="e-mail"):
+        workflow.resend("doc1", "signer1", estimate_only=True)
+    assert not any(path.endswith("/resend") for _, path, _ in events)
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("changed", [
+    {"whatsapp_phone_number": "+15555550101"}, {"email": "other@example.invalid"},
+    {"government_id": None}, {"full_name": "Different Recipient"},
+])
+def test_contact_response_must_match_confirmation(backend, existing, changed):
+    workflow, events, _, doc, _ = backend
+    if existing:
+        doc["contacts"] = [{"id": "signer1", "full_name": RECIPIENT.full_name, "email": CONTACT}]
+    doc["normalized"] = changed
+    recipient = replace(RECIPIENT, verification_method="DigitalCertificate",
+                        notification_method="Whatsapp", whatsapp_phone_number="+15555550100",
+                        government_id="10000098744")
+    with pytest.raises(AssinafyError) as exc:
+        workflow.send("doc1", [recipient], max_total_credits=1)
+    assert "contato" in error_message(exc.value)
+    assert not any(path.endswith("/assignments") for _, path, _ in events)
+
+
+def test_api_refusals_explain_recovery():
+    assert "37 segundos" in error_message(ApiError("Wait", 429, headers={"Retry-After": "37"}))
+    assert "plano" in error_message(ApiError("Plan", 403, {"code": "PlanRestricted"}))
+    assert "Reconecte" in error_message(ApiError("Scope", 403, {"code": "InsufficientScope"}))
+    assert "e-mail" in error_message(ApiError("Invalid", 400, {"code": "InvalidEmail"}))
+
+
+def test_document_includes_envelope_context(backend):
+    workflow, _, _, doc, _ = backend
+    doc["envelope"] = {"id": "envelope1", "name": "Example"}
+    assert workflow.document("doc1")["envelope"] == doc["envelope"]
