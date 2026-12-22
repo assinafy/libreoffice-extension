@@ -9,7 +9,7 @@ localmente e enviado à Assinafy somente após confirmação.
 1. Instale o LibreOffice 26.8 ou posterior com Python/UNO 3.11+. No Linux,
    instale também o provedor de scripts Python quando a distribuição o separar.
 2. Abra **Ferramentas → Gerenciador de extensões → Adicionar**, selecione
-   `assinafy-1.4.0.oxt` e reinicie o LibreOffice.
+   `assinafy-1.5.0.oxt` e reinicie o LibreOffice.
 3. Abra **Assinafy → Conectar conta** e clique em **Conectar**.
 
 O pacote já contém o SDK Assinafy e suas dependências. A rede deve permitir
@@ -51,7 +51,7 @@ completo e e-mail. A extensão oferece estas verificações:
 
 | Método | Requisitos |
 | --- | --- |
-| `Email` | Código e convite por e-mail. |
+| `Email` | Convite e código por e-mail. Também é possível assinar pela conta Assinafy com esse e-mail confirmado. |
 | `Whatsapp` | Código e convite por WhatsApp; telefone E.164 e plano pago. |
 | `DigitalCertificate` | CPF/CNPJ, recurso no plano e certificado ICP-Brasil A1/A3 do signatário. |
 | `IdDocumentFaceMatchBasic` | CPF, recurso no plano, documento, foto e prova de vida no fluxo hospedado. |
@@ -63,15 +63,30 @@ para cadastrar e reutilizar contatos.
 
 Signatários na mesma etapa assinam em paralelo. As etapas começam em 1 e não
 podem ter intervalos; um signatário por certificado fica sozinho em sua etapa.
-O mesmo e-mail não pode aparecer duas vezes. CPF e CNPJ têm os dígitos
-verificados; certificados aceitam CNPJ numérico ou alfanumérico, e biometria
-aceita somente CPF.
+Cadastre cada e-mail uma vez. Em **Assinar como**, escolha o papel indicado
+na página de certificação, por exemplo, parte ou testemunha. Use **Segundo
+papel** se a mesma pessoa assinar em duas capacidades. Ela recebe um convite,
+passa pela verificação uma vez e assina uma vez para os dois papéis. Escolher
+**Aprovador** indica um papel no certificado e não cria uma etapa de aprovação.
+
+A extensão verifica os dígitos de CPF e CNPJ. Certificados aceitam CNPJ
+numérico ou alfanumérico. A biometria aceita somente CPF.
 
 Mensagem e expiração são opcionais. A expiração usa RFC 3339 com fuso, como
 `2030-12-31T23:59:00Z`. Escolha uma data pelo menos uma hora no futuro, até
 `2106-02-07T06:28:15Z`. A extensão busca contatos pelo e-mail e preenche
 apenas os dados ausentes. Se o nome, e-mail, CPF/CNPJ ou telefone salvo
 divergir do confirmado, corrija o contato na Assinafy antes de enviar.
+
+As duas opções abaixo começam desativadas. Confira a seleção antes de enviar.
+
+- Em **Lembretes por e-mail**, escolha a frequência diária ou semanal nos
+  planos pagos. A Assinafy envia até cinco lembretes a quem recebeu o convite
+  por e-mail e ainda não assinou. Os lembretes podem consumir créditos e param
+  quando o destinatário os desativa, o pedido termina ou o prazo vence.
+- **Exigir rolagem até o fim antes de assinar** condiciona a assinatura à
+  rolagem na página da Assinafy. A declaração fica na página de certificação.
+  Ela não comprova que o signatário leu o conteúdo.
 
 ### 3. Revisar e enviar
 
@@ -80,21 +95,24 @@ mudar o arquivo original. Confira todas as páginas na prévia; no Calc, revise
 áreas de impressão e quebras. O limite é 25 MiB e 2.000 páginas.
 
 A primeira confirmação mostra workspace, arquivo, destinatários, métodos,
-canais, telefones e etapas. Aceitá-la envia o PDF e consulta o custo sem criar
-convites. A segunda mostra também mensagem, expiração e créditos; somente ela
-cria o pedido de assinatura e envia notificações. A estimativa não reserva
+canais, telefones, etapas, papéis, lembretes e rolagem. Aceitá-la envia o PDF e
+consulta o custo sem criar convites. A segunda mostra também mensagem,
+expiração e créditos. Somente ao aceitá-la você cria o pedido de assinatura
+e envia notificações. A estimativa não reserva
 saldo. O envio limita os créditos ao total confirmado; se o custo subir, consulte
 o custo e confirme novamente. A API revalida plano e recursos no envio.
 
-Se você cancelar depois do upload, use **Envios recentes → Acompanhar → Retomar
+Se você cancelar depois do upload ou precisar regularizar o saldo ou um
+pagamento pendente, use **Envios recentes → Acompanhar → Retomar
 envio**. A extensão baixa e revisa o PDF original, consulta o custo novamente e
-não cria outra cópia.
+não cria outra cópia. Informe de novo os destinatários e as opções do convite.
 
 ### 4. Acompanhar e reenviar
 
 Em **Assinafy → Envios recentes**, pesquise, navegue e escolha **Acompanhar**.
 **Atualizar** consulta documento e signatários e mostra o nome do envelope
-quando houver. Para conferir a entrega, selecione um signatário e clique em
+quando houver. Selecione um signatário e clique em **Papéis** para consultar
+as capacidades registradas no envio. Para conferir a entrega, clique em
 **Notificações**. O histórico mostra horários de envio, entrega, abertura
 e falha, além da explicação de eventuais erros. A abertura pode ser automática
 e não comprova a leitura. A ausência de registro também não exclui a leitura.
@@ -102,8 +120,9 @@ e não comprova a leitura. A ausência de registro também não exclui a leitura
 **Reenviar convite** atualiza o destinatário, consulta o custo e mostra e-mail,
 canal, telefone e créditos antes de pedir confirmação. Uma leitura final compara
 e-mail, telefone e canal; qualquer mudança exige nova confirmação. Sem um canal
-retornado pela API, o reenvio fica bloqueado até a atualização. Convites de
-etapas futuras aguardam a conclusão da etapa anterior.
+retornado pela API, o reenvio fica bloqueado até a atualização. Quem já assinou
+não recebe lembretes. Convites de etapas futuras aguardam a conclusão da etapa
+anterior. Confira o histórico se o servidor não confirmar o reenvio.
 
 Na biometria, `InReview` e `pending_identity_review` exigem decisão no painel
 Assinafy. A extensão exibe a situação, mas documento de identidade, selfie,
@@ -132,12 +151,19 @@ exclusão é bloqueada. Excluir durante a assinatura ou a revisão de identidade
 cancela o pedido e notifica os signatários e o responsável. Envios agendados
 para um documento excluído falharão.
 
+Se o workspace adotar retenção automática, guarde os arquivos necessários
+antes da data informada pela Assinafy. O proprietário pode restaurar um
+documento ocultado pela retenção antes do apagamento, que ocorre 30 dias
+depois. Essa restauração não se aplica à exclusão manual.
+
 ## Gestão de contratos
 
 Em **Envios recentes → Acompanhar → Contrato**, cadastre contraparte, CPF/CNPJ,
 valor, moeda, datas, renovação automática, prazo de renovação e aviso prévio.
 Revise e confirme toda alteração. Campos vazios removem o valor; responsável,
 metadados e referências externas que não aparecem no formulário são preservados.
+Documentos cancelados, recusados ou vencidos não aceitam novos termos nem
+novos vínculos. Os termos e vínculos existentes continuam disponíveis.
 
 **Assinafy → Gestão de contratos** pesquisa, filtra e acompanha termos. Leituras
 continuam disponíveis sem o recurso do plano; escritas dependem dele. Para
@@ -152,12 +178,18 @@ documento e assinaturas; contratos encerrados não podem ser renovados. Mudança
 concorrentes exigem atualização e nova confirmação. Avisos e transições seguem
 o calendário de Brasília e as preferências do responsável na Assinafy.
 
-## Envelopes e assinatura incorporada
+## Envelopes, aprovações e assinatura incorporada
 
 Crie e gerencie envelopes no painel Assinafy. Seus documentos continuam
 acessíveis em **Envios recentes**, com acompanhamento, contratos e downloads
 individuais. Um documento de envelope aberto não pode ser excluído isoladamente;
 confira o envelope no painel antes de cancelá-lo.
+
+Em pedidos com aprovação prévia, todos os aprovadores devem aceitar antes da
+primeira etapa de assinatura. Uma recusa interrompe o pedido. A aprovação,
+a transferência de pendências pelo signatário e a substituição de signatários
+pelo remetente acontecem fora da extensão. Depois de uma mudança, use
+**Atualizar** para conferir os destinatários antes de reenviar um convite.
 
 Embed atende aplicações web com um backend próprio; tokens OAuth de aplicativos
 não podem criar sessões Embed. A extensão usa os convites hospedados da Assinafy.

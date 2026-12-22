@@ -22,6 +22,7 @@ from .oauth import OAuth, decode_tokens
 from .workflow import (
     Recipient,
     Workflow,
+    can_resume,
     error_message,
     validate_cost,
     validate_pdf,
@@ -34,6 +35,36 @@ FILTERS = {
     "com.sun.star.presentation.PresentationDocument": ("impress_pdf_Export", "Impress"),
     "com.sun.star.drawing.DrawingDocument": ("draw_pdf_Export", "Draw"),
 }
+CAPACITIES = {
+    "Sign": "Sem papel específico",
+    "Approve": "Aprovador",
+    "Acknowledge": "Ciente",
+    "Party": "Parte",
+    "Witness": "Testemunha",
+    "Intervening": "Interveniente",
+    "Receipt": "Recebimento",
+    "IssuerEndorserGuarantor": "Emitente, endossante e avalista",
+    "IssuerEndorserGuarantorSurety": "Emitente, endossante, avalista e fiador",
+    "Surety": "Fiador",
+    "PartySurety": "Parte e fiador",
+    "JointDebtor": "Devedor solidário",
+    "PartyJointDebtor": "Parte e devedor solidário",
+    "ContractingParty": "Contratante",
+    "ContractedParty": "Contratado",
+    "Landlord": "Locador",
+    "Tenant": "Locatário",
+    "Buyer": "Comprador",
+    "Seller": "Vendedor",
+    "AttorneyInFact": "Procurador",
+    "LegalRepresentative": "Representante legal",
+    "Employer": "Empregador",
+    "Employee": "Empregado",
+}
+REMINDERS = {None: "Desativados", "daily": "Diários", "weekly": "Semanais"}
+
+
+def role_names(roles):
+    return ", ".join(CAPACITIES.get(role, role) for role in roles or ("Sign",))
 
 
 def prop(name, value):
@@ -379,7 +410,7 @@ class App:
         raise ValueError("Abra um documento no Writer, Calc, Impress ou Draw.")
 
     def recipient_dialog(self):
-        d = Dialog(self, "Adicionar signatário", 420, 350)
+        d = Dialog(self, "Adicionar signatário", 420, 388)
         d.edit("name", "~Nome completo", "", 14, 12, 392)
         d.edit("email", "~E-mail", "", 14, 55, 392)
         d.edit("phone", "~WhatsApp (E.164, com + e código do país)", "", 14, 98, 392)
@@ -409,26 +440,41 @@ class App:
             Dropdown=True, StringItemList=("Automática", "E-mail", "WhatsApp"),
             SelectedItems=(0,),
         )
-        d.label("hint", "Mesma etapa: paralelo. Certificado: sozinho na etapa.", 14, 279, 392, 25)
-        d.button("add", "Adicionar", 216, 314, kind=1)
-        d.button("cancel", "Cancelar", 316, 314, kind=2)
+        roles = tuple(CAPACITIES)
+        for name, label, x, items in (
+            ("role", "Assinar como", 14, tuple(CAPACITIES.values())),
+            ("second_role", "Segundo papel (opcional)", 214, ("Nenhum", *CAPACITIES.values())),
+        ):
+            d.label(name + "_label", label, x, 276, 192)
+            d.add("ListBox", name, x, 292, 192, 20, Dropdown=True,
+                  StringItemList=items, SelectedItems=(0,), HelpText=label)
+        d.label("hint", "Mesma etapa: paralelo. Certificado: sozinho na etapa.", 14, 321, 392, 22)
+        d.button("add", "Adicionar", 216, 352, kind=1)
+        d.button("cancel", "Cancelar", 316, 352, kind=2)
         if d.execute() != 1:
             return None
         values = d.values
+        first = values["role"]["SelectedItems"][0]
+        second = values["second_role"]["SelectedItems"][0]
+        capacities = (roles[first], roles[second - 1]) if second else (roles[first],)
+        step = values["step"]["Text"].strip()
+        if not step.isascii() or not step.isdigit() or len(step) > 3 or not 1 <= int(step) <= 100:
+            raise ValueError("Informe a etapa como um inteiro de 1 a 100.")
         recipient = Recipient(
             values["name"]["Text"].strip(),
             values["email"]["Text"].strip(),
             values["government"]["Text"].strip(),
             methods[values["method"]["SelectedItems"][0]][0],
-            int(values["step"]["Text"]),
+            int(step),
             values["phone"]["Text"].strip(),
             ("", "Email", "Whatsapp")[values["notification"]["SelectedItems"][0]],
+            capacities if capacities != ("Sign",) else (),
         )
         recipient.validate()
         return recipient
 
     def compose(self, document_id=None):
-        d = Dialog(self, "Assinafy — preparar envio", 440, 330)
+        d = Dialog(self, "Assinafy — preparar envio", 440, 380)
         if document_id:
             workflow = self.get_workflow()
             existing = self.busy("Consultando documento", lambda: workflow.document(document_id))
@@ -443,7 +489,7 @@ class App:
         def refresh():
             listing.getModel().StringItemList = tuple(
                 f"{r.step}. {r.full_name} <{r.email}> — {r.verification_method} / "
-                f"{r.pricing()['notification_methods'][0]}" for r in recipients
+                f"{r.channel} · {role_names(r.capacities)}" for r in recipients
             )
 
         def add():
@@ -464,8 +510,14 @@ class App:
         d.edit(
             "expires", "Expiração ISO 8601 (opcional; ex.: 2030-12-31T23:59:00Z)", "", 14, 238, 410
         )
-        d.button("continue", "Revisar PDF…", 222, 293, 102, kind=1)
-        d.button("cancel", "Cancelar", 334, 293, kind=2)
+        d.label("reminder_label", "Lembretes por e-mail (plano pago)", 14, 283, 180)
+        d.add("ListBox", "reminder", 14, 299, 170, 20, Dropdown=True,
+              StringItemList=tuple(REMINDERS.values()), SelectedItems=(0,),
+              HelpText="Até cinco lembretes automáticos por signatário com convite por e-mail")
+        d.add("CheckBox", "scroll", 196, 299, 228, 20, State=0,
+              Label="Exigir rolagem até o fim antes de assinar")
+        d.button("continue", "Revisar PDF…", 222, 343, 102, kind=1)
+        d.button("cancel", "Cancelar", 334, 343, kind=2)
         if d.execute() == 1:
             return self.send_flow(
                 recipients,
@@ -473,6 +525,8 @@ class App:
                 d.values["expires"]["Text"].strip() or None,
                 doc=doc,
                 document_id=document_id,
+                reminder=tuple(REMINDERS)[d.values["reminder"]["SelectedItems"][0]],
+                scroll=bool(d.values["scroll"]["State"]),
             )
         return {"status": "cancelled"}
 
@@ -552,8 +606,11 @@ class App:
         finally:
             pdf.close(True)
 
-    def send_flow(self, recipients, message="", expires_at=None, doc=None, document_id=None):
-        validate_request(recipients, message, expires_at)
+    def send_flow(
+        self, recipients, message="", expires_at=None, doc=None, document_id=None, *,
+        reminder=None, scroll=False,
+    ):
+        validate_request(recipients, message, expires_at, reminder=reminder, scroll=scroll)
         workflow = self.get_workflow()
         account = self.busy("Consultando workspace", workflow.account_info)
         if document_id:
@@ -585,9 +642,14 @@ class App:
             summary = "\n".join(
                 f"Etapa {r.step}: {r.full_name} <{r.email}>\n"
                 f"  {r.verification_method} {r.government_id}\n"
-                f"  Notificação: {r.pricing()['notification_methods'][0]} "
-                f"{r.whatsapp_phone_number}"
+                f"  Assinar como: {role_names(r.capacities)}\n"
+                f"  Notificação: {r.channel} {r.whatsapp_phone_number}"
                 for r in recipients
+            )
+            summary += (
+                f"\n\nLembretes por e-mail: {REMINDERS[reminder]}"
+                + (" (até cinco por signatário com convite por e-mail)" if reminder else "")
+                + f"\nExigir rolagem até o fim: {'sim' if scroll else 'não'}"
             )
             if not document_id and not self.box(
                 f"Workspace: {account.get('name', account['id'])}\nArquivo: {filename}\n\n"
@@ -609,12 +671,18 @@ class App:
         document_id = prepared["document_id"]
         estimate = prepared["estimate"]
         if estimate.get("has_sufficient_resources") is not True:
-            self.box(
-                "O workspace não tem recursos suficientes para este envio.\n"
-                "Documento preservado: " + document_id
-            )
+            reason = {
+                "PendingPayment": "O workspace tem um pagamento pendente.",
+                "InsufficientDocuments": "O workspace não tem documentos suficientes.",
+                "InsufficientCredits": "O workspace não tem créditos suficientes.",
+            }.get(estimate.get("blocking_reason"), "O custo deste envio não foi autorizado.")
+            self.box(reason + "\nDocumento preservado: " + document_id)
             return {"status": "prepared", "document_id": document_id}
-        cost = validate_cost(estimate.get("total_credits"))
+        try:
+            cost = validate_cost(estimate.get("total_credits"))
+        except ValueError as exc:
+            self.box(f"{exc}\nDocumento preservado: {document_id}", error=True)
+            return {"status": "prepared", "document_id": document_id}
         if not self.box(
             f"Enviar os convites pelos canais indicados agora?\n\n{summary}\n\n"
             f"Mensagem: {message}\nExpiração: {expires_at or 'sem expiração'}\n"
@@ -625,7 +693,7 @@ class App:
         assignment = self.busy(
             "Enviando convites", lambda: workflow.send(
                 document_id, recipients, message, expires_at,
-                max_total_credits=cost,
+                max_total_credits=cost, reminder=reminder, scroll=scroll,
             )
         )
         self.box("Pedido criado. Confira a entrega em Notificações.\nDocumento: " + document_id)
@@ -725,12 +793,12 @@ class App:
             ):
                 selection.getModel().SelectedItems = (3,)
             listing.getModel().StringItemList = tuple(
-                f"{s.get('step', 1)}. {s.get('full_name', '')} <{s.get('email', '')}> · "
+                f"{s.get('step') or 1}. {s.get('full_name', '')} <{s.get('email') or '—'}> · "
                 + ("assinado" if s.get("completed") else "pendente")
                 + " · " + str(s.get("identity_verification_status") or "")
                 for s in signers
             )
-            d.controls["resume"].setEnable(not bool(doc.get("assignment")))
+            d.controls["resume"].setEnable(can_resume(doc))
 
         def resume():
             self.compose(document_id)
@@ -784,6 +852,14 @@ class App:
                     for entry in history
                 ) or "Nenhuma notificação registrada. Etapas futuras aguardam a anterior.")
             )
+
+        def capacities():
+            signer = selected_signer()
+            roles = self.busy(
+                "Consultando papéis",
+                lambda: workflow.signer_capacities(document_id, signer["id"]),
+            )
+            self.box(f"{signer.get('full_name', '')}\nAssinar como: {role_names(roles)}")
 
         def download():
             artifact = artifacts[selection.getSelectedItemPos()][0]
@@ -848,6 +924,7 @@ class App:
         d.button("refresh", "Atualizar", 14, 237, fn=refresh)
         d.button("resume", "Retomar envio…", 114, 237, 120, fn=resume)
         d.button("resend", "Reenviar convite…", 244, 237, 130, fn=resend)
+        d.button("capacities", "Papéis…", 384, 237, fn=capacities)
         d.button("delete", "Excluir…", 14, 269, fn=delete)
         d.button("notifications", "Notificações…", 114, 269, 120, fn=notifications)
         d.button("contract", "Contrato…", 244, 269, 130,
@@ -901,19 +978,21 @@ class App:
                     "Renovação automática: " + ("sim" if terms.get("auto_renew") else "não"),
                     "Período: " + str(terms.get("term", "—")),
                 ]
+            blocked = current is None and doc.get("status") in {
+                "expired", "rejected_by_user", "rejected_by_signer",
+            }
+            if blocked:
+                lines.insert(1, "Este documento não aceita novos termos nem vínculos.")
             details.Text = "\n".join(lines)
             d.controls["edit_terms"].setEnable(
-                not (amendment and current.get("status") == "applied")
+                not blocked and not (amendment and current.get("status") == "applied")
             )
-            d.controls["link"].setEnable(current is None)
+            d.controls["link"].setEnable(current is None and not blocked)
             d.controls["unlink"].setEnable(amendment and current.get("status") == "pending")
             d.controls["family"].setEnable(current is not None)
-            d.controls["renew"].setEnable(
-                bool(current) and not amendment and current.get("status") != "terminated"
-            )
-            d.controls["terminate"].setEnable(
-                bool(current) and not amendment and current.get("status") != "terminated"
-            )
+            can_manage = bool(current) and not amendment and current.get("status") != "terminated"
+            d.controls["renew"].setEnable(can_manage)
+            d.controls["terminate"].setEnable(can_manage)
 
         def edit():
             self.contract_editor(document_id, current)

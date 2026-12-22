@@ -285,6 +285,9 @@ def test_holders_of_one_connection_never_replay_a_rotated_token():
         # first still holds r1: disconnecting revokes the current token instead.
         first.disconnect()
         assert sent == ["r0", "r1", "r2"] and server["live"] is None and load() == {}
+        with pytest.raises(ConnectionError):
+            second.access_token()
+        assert sent == ["r0", "r1", "r2"]
     finally:
         first.close()
         second.close()

@@ -44,7 +44,10 @@ def check_native(ctx, profile, output):
     assert set(submenu.getElementNames()) == {"Send", "History", "Contracts", "Settings"}
     installed = next(Path(profile).rglob("assinafy_libreoffice/ui.py")).parent.parent
     sys.path.insert(0, str(installed))
-    from assinafy_libreoffice.ui import App, Dialog, Recipient, Shown
+    from assinafy.types import SIGNER_CAPACITIES
+    from assinafy_libreoffice.ui import CAPACITIES, App, Dialog, Recipient, Shown
+
+    assert CAPACITIES.keys() == SIGNER_CAPACITIES
 
     app = App(ctx)
     real_execute = Dialog.execute
@@ -101,7 +104,7 @@ def check_native(ctx, profile, output):
 
     def check_confirmations(doc, original):
         events, reviewed = [], []
-        real_preview, real_box = app.preview, app.box
+        real_preview, real_box, real_flow = app.preview, app.box, app.send_flow
         account = {"id": "test-workspace", "name": "Test workspace"}
         estimate = {"has_sufficient_resources": True, "total_credits": 0}
 
@@ -110,8 +113,10 @@ def check_native(ctx, profile, output):
             events.append("upload")
             return {"document_id": "test-document", "estimate": estimate}
 
-        def send(*args, max_total_credits):
+        def send(*args, max_total_credits, reminder, scroll):
             assert max_total_credits == estimate["total_credits"]
+            assert reminder == "weekly" and scroll is True
+            assert args[1][0].capacities == ("Party", "Witness")
             events.append("send")
             return {"id": "test-assignment"}
 
@@ -123,7 +128,9 @@ def check_native(ctx, profile, output):
             prepare=prepare,
             send=send,
         )
-        recipient = Recipient("Test Recipient", "recipient" + "@" + "example.invalid")
+        recipient_choice.update(method=0, notification=1, dual=True)
+        recipient = app.recipient_dialog()
+        assert recipient.capacities == ("Party", "Witness")
         try:
             for review, choices, resume, expected, calls in (
                 (False, (), False, "cancelled", []),
@@ -142,16 +149,31 @@ def check_native(ctx, profile, output):
 
                 app.preview = preview
                 def box(text, query=False, error=False, answers=confirmations):
+                    if query:
+                        assert "Parte, Testemunha" in text and "Semanais" in text
+                        assert "rolagem até o fim: sim" in text
                     if query and "canais indicados" in text:
                         assert "Notificação:" in text and "Email" in text
                     return next(answers) if query else True
 
                 app.box = box
                 result = app.send_flow(
-                    [recipient], doc=doc, document_id="test-document" if resume else None
+                    [recipient], doc=doc, document_id="test-document" if resume else None,
+                    reminder="weekly", scroll=True,
                 )
                 assert result["status"] == expected and events == calls, (result, events)
+            events.clear()
+            estimate.pop("total_credits")
+            errors = []
+            app.box = lambda text, **_kw: errors.append(text)
+            result = app.send_flow([recipient], document_id="test-document")
+            assert result == {"status": "prepared", "document_id": "test-document"}
+            assert len(errors) == 1 and "test-document" in errors[0] and not events
+            app.send_flow = lambda recipients, *args, **kwargs: kwargs
+            options = app.compose()
+            assert options["reminder"] == "daily" and options["scroll"] is True
         finally:
+            app.send_flow = real_flow
             app.workflow = None
             app.preview, app.box = real_preview, real_box
 
@@ -196,6 +218,7 @@ def check_native(ctx, profile, output):
 
         app.workflow = SimpleNamespace(
             document=lambda _: doc, resend=resend, delete=delete, notification_history=history,
+            signer_capacities=lambda *_: ["Party", "Witness"],
         )
         answers = iter((False, True, False, True))
 
@@ -204,7 +227,7 @@ def check_native(ctx, profile, output):
             return next(answers) if query else True
 
         def button(dialog, name, *args, **kwargs):
-            if name in {"notifications", "resend", "delete"}:
+            if name in {"notifications", "resend", "delete", "capacities"}:
                 buttons[name] = kwargs["fn"]
             return real_button(dialog, name, *args, **kwargs)
 
@@ -216,6 +239,8 @@ def check_native(ctx, profile, output):
                     listing = dialog.controls["signers"]
                     assert "InReview" in listing.getModel().StringItemList[0]
                     listing.selectItemPos(0, True)
+                    buttons["capacities"]()
+                    assert "Parte, Testemunha" in messages.pop()
                     buttons["notifications"]()
                     buttons["resend"]()
                     assert events == ["estimate"], "Declined confirmation must not resend"
@@ -309,14 +334,15 @@ def check_native(ctx, profile, output):
                 "term": 2, "renewal_term_months": 12, "end_date": "2030-12-31", "updated_at": stamp}
         real_button, real_box = Dialog.button, app.box
         try:
-            for record in (root, {"resource": "document_contract_amendment", "status": "pending",
-                                 "terms": {"value": 100, "auto_renew": False}, "currency": "BRL",
-                                 "updated_at": stamp},
-                           {"resource": "document_contract_amendment", "status": "applied",
-                            "terms": {}, "updated_at": stamp}):
+            pending = {
+                "resource": "document_contract_amendment", "status": "pending",
+                "terms": {"value": 100, "auto_renew": False}, "currency": "BRL",
+                "updated_at": stamp,
+            }
+            for record in (None, root, pending, pending | {"status": "applied", "terms": {}}):
                 events, buttons, messages = [], {}, []
                 app.workflow = SimpleNamespace(
-                    document=lambda _: {"name": "Test contract"},
+                    document=lambda _: {"name": "Test contract", "status": "expired"},
                     contract=lambda _, record=record: record,
                     related_contract=lambda _: root | {"amendments": []},
                     renew_contract=lambda doc, data, events=events: events.append(("renew", data)),
@@ -343,6 +369,11 @@ def check_native(ctx, profile, output):
                         dialog.controls["reason"].Text = "Test termination"
                     if "terms" in dialog.controls:
                         def actions():
+                            if record is None:
+                                assert not dialog.controls["edit_terms"].isEnabled()
+                                assert not dialog.controls["link"].isEnabled()
+                                events.append("blocked")
+                                return
                             amendment = record["resource"] == "document_contract_amendment"
                             if record["status"] == "applied":
                                 assert not dialog.controls["edit_terms"].isEnabled()
@@ -354,6 +385,7 @@ def check_native(ctx, profile, output):
                                 assert not events
                                 buttons["unlink"]()
                             else:
+                                assert dialog.controls["edit_terms"].isEnabled()
                                 buttons["family"]()
                                 buttons["renew"]()
                                 assert not events
@@ -369,7 +401,9 @@ def check_native(ctx, profile, output):
 
                 Dialog.button, Dialog.execute = button, execute
                 app.contract_details("test-document")
-                if record is root:
+                if record is None:
+                    assert events == ["blocked"]
+                elif record is root:
                     assert events == [
                         ("renew", {"term": 2, "updated_at": stamp}),
                         ("terminate", {"reason": "Test termination", "updated_at": stamp}),
@@ -394,6 +428,17 @@ def check_native(ctx, profile, output):
             dialog.controls["notification"].getModel().SelectedItems = (
                 recipient_choice["notification"],
             )
+            if recipient_choice.get("dual"):
+                roles = tuple(CAPACITIES)
+                dialog.controls["role"].getModel().SelectedItems = (roles.index("Party"),)
+                dialog.controls["second_role"].getModel().SelectedItems = (
+                    roles.index("Witness") + 1,
+                )
+        if "reminder" in dialog.controls:
+            assert dialog.controls["scroll"].getModel().State == 0
+            assert dialog.controls["reminder"].getModel().SelectedItems == (0,)
+            dialog.controls["reminder"].getModel().SelectedItems = (1,)
+            dialog.controls["scroll"].getModel().State = 1
         timer = threading.Timer(0.25, lambda: dialog.control.endDialog(result))
         listener = Shown(timer.start)
         dialog.control.addWindowListener(listener)
@@ -471,6 +516,7 @@ def check_native(ctx, profile, output):
                         assert isinstance(recipient, Recipient)
                         assert recipient.full_name == "Test Recipient"
                         assert recipient.verification_method == code
+                        assert not recipient.capacities
                         assert recipient.pricing()["notification_methods"] == [channel]
                         assert recipient.whatsapp_phone_number == "+15555550100"
                     print("Checking settings", flush=True)

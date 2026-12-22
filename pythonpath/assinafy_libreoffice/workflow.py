@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from assinafy import ApiError, AssinafyClient, AssinafyError, ValidationError
+from assinafy.types import SIGNER_CAPACITIES
 from assinafy.utils import (
     validate_credit_ceiling,
     validate_datetime,
@@ -29,6 +30,14 @@ class Recipient:
     step: int = 1
     whatsapp_phone_number: str = ""
     notification_method: str = ""
+    capacities: tuple[str, ...] = ()
+
+    @property
+    def channel(self):
+        """Resolve the single invitation channel shown in both confirmations."""
+        return self.notification_method or (
+            "Whatsapp" if self.verification_method == "Whatsapp" else "Email"
+        )
 
     def validate(self):
         if not isinstance(self.full_name, str) or not self.full_name.strip():
@@ -40,9 +49,7 @@ class Recipient:
         except ValidationError as exc:
             raise ValueError("Informe um e-mail válido para cada signatário.") from exc
         try:
-            validate_signer_methods(
-                self.verification_method, self.pricing()["notification_methods"]
-            )
+            validate_signer_methods(self.verification_method, [self.channel])
         except ValidationError as exc:
             raise ValueError("Selecione métodos de verificação e notificação compatíveis.") from exc
         if not isinstance(self.whatsapp_phone_number, str) or (
@@ -50,11 +57,15 @@ class Recipient:
             and not re.fullmatch(r"\+[1-9][0-9]{1,14}", self.whatsapp_phone_number)
         ):
             raise ValueError("Informe o WhatsApp no formato internacional E.164, com + e país.")
-        if (
-            self.pricing()["notification_methods"] == ["Whatsapp"]
-            and not self.whatsapp_phone_number
-        ):
+        if self.channel == "Whatsapp" and not self.whatsapp_phone_number:
             raise ValueError("A notificação por WhatsApp exige um número de telefone.")
+        if (
+            not isinstance(self.capacities, tuple)
+            or len(self.capacities) > 2
+            or any(not isinstance(c, str) or c not in SIGNER_CAPACITIES for c in self.capacities)
+            or len(set(self.capacities)) != len(self.capacities)
+        ):
+            raise ValueError("Escolha até dois papéis distintos para o signatário.")
         if isinstance(self.step, bool) or not isinstance(self.step, int) or self.step < 1:
             raise ValueError("A etapa de assinatura deve ser um inteiro positivo.")
         if not isinstance(self.government_id, str) or len(self.government_id) > 32:
@@ -91,17 +102,28 @@ class Recipient:
         return missing
 
     def pricing(self):
-        channel = self.notification_method or (
-            "Whatsapp" if self.verification_method == "Whatsapp" else "Email"
-        )
-        return {"verification_method": self.verification_method, "notification_methods": [channel]}
+        """Price each contact once, including when they sign in two capacities."""
+        return {
+            "step": self.step, "verification_method": self.verification_method,
+            "notification_methods": [self.channel],
+        }
+
+    def assignment_rows(self, signer_id):
+        """Repeat the same contact and signing settings for each explicit capacity."""
+        signer = {"id": signer_id, **self.pricing()}
+        return [signer | {"sign_as": role} for role in self.capacities] or [signer]
 
 
-def validate_request(recipients, message="", expires_at=None):
+def validate_request(recipients, message="", expires_at=None, *, reminder=None, scroll=False):
+    """Validate the native virtual assignment before upload and before submission."""
     if not recipients or len(recipients) > 100:
         raise ValueError("Informe entre 1 e 100 signatários.")
     if not isinstance(message, str) or len(message) > 2000:
         raise ValueError("A mensagem deve ter até 2000 caracteres.")
+    if reminder not in (None, "daily", "weekly") or not isinstance(scroll, bool):
+        raise ValueError("Confira as opções de lembrete e leitura.")
+    if reminder and not any(r.channel == "Email" for r in recipients):
+        raise ValueError("Lembretes automáticos exigem pelo menos um convite por e-mail.")
     try:
         validate_datetime(expires_at, "expires_at", allow_none=True)
     except ValidationError as exc:
@@ -127,6 +149,14 @@ def validate_request(recipients, message="", expires_at=None):
     steps = {recipient.step for recipient in recipients}
     if steps != set(range(1, len(steps) + 1)):
         raise ValueError("As etapas devem começar em 1 e seguir sem intervalos: 1, 2, 3…")
+
+
+def can_resume(doc):
+    """Virtual signing can begin before the PDF finishes processing."""
+    return (
+        "assignment" in doc and doc["assignment"] is None and not doc.get("is_closed")
+        and doc.get("status") in {"uploaded", "metadata_processing", "metadata_ready"}
+    )
 
 
 def validate_cost(cost):
@@ -168,6 +198,7 @@ def error_message(error):
             return {
                 "ContractChanged": "O contrato mudou. Atualize e confirme novamente.",
                 "DocumentAssigned": "O documento recebeu um envio. Atualize antes de excluir.",
+                "DocumentClosed": "O documento foi encerrado. Atualize seu status.",
                 "EnvelopeOpen": "O envelope ainda está aberto. Consulte-o antes de excluir.",
                 "DocumentNotReady": "O documento não permite esta operação. Atualize seu status.",
                 "CreditCeilingExceeded": "O custo aumentou. Consulte o custo e confirme novamente.",
@@ -177,8 +208,12 @@ def error_message(error):
                 f"{item.get('field') or 'Pedido'}: {item.get('message') or item.get('code', '')}"
                 for item in error.errors
             )
-        if error.status_code == 400 and code == "InvalidEmail":
-            return "A Assinafy não conseguiu entregar mensagens a esse e-mail. Confira o endereço."
+        if error.status_code == 400:
+            return {
+                "InvalidEmail": "Confira o endereço. A Assinafy não pôde entregar o e-mail.",
+                "InsufficientDocuments": "O workspace não tem documentos ou créditos suficientes.",
+                "InsufficientCredits": "Créditos insuficientes. Consulte o custo novamente.",
+            }.get(code, "Dados recusados. Confira destinatários, documento e permissões do plano.")
         if error.status_code == 403:
             return {
                 "InsufficientScope": "Reconecte a conta e autorize as permissões solicitadas.",
@@ -188,7 +223,6 @@ def error_message(error):
         if error.status_code == 429 and error.retry_after is not None:
             return f"Limite de requisições atingido. Aguarde {error.retry_after} segundos."
         return {
-            400: "Dados recusados. Confira destinatários, documento e permissões do plano.",
             401: "Sua autorização expirou. Reconecte a conta.",
             404: "O documento ou recurso não está disponível.",
             429: "Limite de requisições atingido. Aguarde e tente novamente.",
@@ -215,19 +249,18 @@ class Workflow:
                 "Não foi possível atualizar o histórico local.", {"document_id": document_id}
             ) from exc
 
-    def client(self, **options):
-        # assinafy >= 1.9.1 requires TLS 1.2+ on its own client, proxied transports included.
+    def client(self, *, write=False, **options):
+        scope = "documents:write" if write else "documents:read"
         return self.factory(
-            token=self.oauth.access_token(), base_url=self.oauth.config.api_url, **options
+            token=self.oauth.require(scope), base_url=self.oauth.config.api_url, **options
         )
 
     def call(self, action, *, write=False):
         with self.oauth.lock:
             for attempt in range(2):
-                self.oauth.require("documents:write" if write else "documents:read")
                 try:
                     if self.account is None:
-                        with self.client() as client:
+                        with self.client(write=write) as client:
                             accounts = client.accounts.list()
                             if len(accounts) != 1:
                                 raise ConnectionError(
@@ -235,7 +268,7 @@ class Workflow:
                                 )
                             require_id(accounts[0])
                             self.account = accounts[0]
-                    with self.client(account_id=self.account["id"]) as client:
+                    with self.client(write=write, account_id=self.account["id"]) as client:
                         return action(client)
                 except ApiError as exc:
                     if exc.status_code != 401 or attempt:
@@ -261,6 +294,8 @@ class Workflow:
             doc = client.documents.get(document_id, expand="envelope")
             if doc.get("account_id") != self.account["id"]:
                 raise ConnectionError("O documento não pertence ao workspace conectado.")
+            if doc.get("id") != document_id or "assignment" not in doc:
+                raise ValueError("Resposta de documento inválida. Atualize o documento.")
             return doc
 
         return self.call(get)
@@ -298,10 +333,12 @@ class Workflow:
 
     def unassigned_document(self, document_id):
         doc = self.document(document_id)
-        if doc.get("assignment"):
+        if doc["assignment"] is not None:
             raise ValueError(
                 "Este documento já tem um envio. Atualize o status antes de continuar."
             )
+        if not can_resume(doc):
+            raise ValueError("O documento não pode receber um envio. Atualize o status.")
         return doc
 
     def estimate(self, document_id, recipients):
@@ -335,22 +372,27 @@ class Workflow:
             raise ValueError("O contato não contém os dados confirmados. Confira na Assinafy.")
         return require_id(signer)
 
-    def send(self, document_id, recipients, message="", expires_at=None, *, max_total_credits):
+    def send(
+        self, document_id, recipients, message="", expires_at=None, *,
+        max_total_credits, reminder=None, scroll=False,
+    ):
+        """Create one confirmed assignment with the quoted spending limit."""
         validate_cost(max_total_credits)
-        validate_request(recipients, message, expires_at)
+        validate_request(recipients, message, expires_at, reminder=reminder, scroll=scroll)
         self.unassigned_document(document_id)
         self._record(document_id, "sending")
         try:
-            signers = [
-                {"id": self._resolve_signer(r), "step": r.step, **r.pricing()}
-                for r in recipients
-            ]
+            signers = []
+            for recipient in recipients:
+                signers.extend(recipient.assignment_rows(self._resolve_signer(recipient)))
             payload = {
                 "method": "virtual", "signers": signers, "message": message,
                 "max_total_credits": max_total_credits,
+                "reminder": reminder,
+                "expires_at": expires_at,
             }
-            if expires_at:
-                payload["expires_at"] = expires_at
+            if scroll:
+                payload["require_scroll_to_end"] = True
             validate_request(recipients, message, expires_at)
             result = self.call(lambda c: c.assignments.create(document_id, payload), write=True)
             require_id(result)
@@ -384,6 +426,15 @@ class Workflow:
                 return row["notification_history"]
         raise ValueError("O signatário não pertence mais a este envio. Atualize o documento.")
 
+    def signer_capacities(self, document_id, signer_id):
+        """Read the selected signer's certificate roles in assignment order."""
+        self.document(document_id)
+        rows = self.call(lambda c: c.documents.signer_capacities(document_id))
+        roles = [row["sign_as"] for row in rows if row["signer_id"] == signer_id]
+        if not roles:
+            raise ValueError("Papéis não disponíveis. Atualize o documento.")
+        return roles
+
     def resend(self, document_id, signer_id, *, estimate_only=False, confirmed=None):
         """Quote the refreshed recipient or resend only to the confirmed destination."""
         doc = self.document(document_id)
@@ -392,6 +443,8 @@ class Workflow:
         signer = next((s for s in assignment.get("signers", []) if s.get("id") == signer_id), None)
         if signer is None:
             raise ValueError("O signatário não pertence a este envio.")
+        if signer.get("completed") or doc.get("is_closed"):
+            raise ValueError("O signatário já assinou ou o documento foi encerrado.")
         if signer.get("notification_methods") not in (["Email"], ["Whatsapp"]):
             raise ValueError("O canal do convite não está disponível. Atualize o documento.")
         if not estimate_only and (
@@ -412,10 +465,13 @@ class Workflow:
                 write=True,
             )
             return signer, estimate
-        return self.call(
+        result = self.call(
             lambda c: c.assignments.resend_notification(document_id, assignment_id, signer_id),
             write=True,
         )
+        if result.get("is_sent") is not True:
+            raise ValueError("Reenvio não confirmado. Confira as notificações antes de repetir.")
+        return result
 
     def list_contracts(self, page=1, search="", status=""):
         if isinstance(page, bool) or not isinstance(page, int) or page < 1:

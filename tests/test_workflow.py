@@ -53,6 +53,8 @@ def backend(monkeypatch):
             data = doc
         elif path == "documents/doc1/notification-history":
             data = doc["deliveries"]
+        elif path == "documents/doc1/signer-capacities":
+            data = doc["capacities"]
         elif path.endswith("/estimate-resend-cost"):
             data = {"total": 0, "has_sufficient_credits": True}
         elif path.endswith("estimate-cost"):
@@ -71,7 +73,7 @@ def backend(monkeypatch):
         elif path.endswith("/download/certificated"):
             return httpx.Response(200, content=PDF)
         elif path.endswith("/resend"):
-            data = {"is_sent": True}
+            data = {"is_sent": doc.get("is_sent", True)}
         elif path == "documents/statuses":
             data = [{"code": "metadata_ready", "deletable": True}]
         else:
@@ -390,11 +392,11 @@ def test_all_signing_and_notification_payloads(backend, method, channel):
     )
     workflow.estimate("doc1", [recipient])
     workflow.send("doc1", [recipient], max_total_credits=0)
-    pricing = {"verification_method": method, "notification_methods": [channel]}
+    pricing = {"step": 1, "verification_method": method, "notification_methods": [channel]}
     estimate = next(json.loads(b) for _, p, b in events if p.endswith("estimate-cost"))
     assert estimate == {"method": "virtual", "signers": [pricing]}
     assignment = json.loads(events[-1][2])
-    assert assignment["signers"] == [{"id": "signer1", "step": 1, **pricing}]
+    assert assignment["signers"] == [{"id": "signer1", **pricing}]
     contact = next(
         json.loads(b) for m, p, b in events
         if m == "POST" and p == "accounts/account1/signers"
@@ -650,3 +652,95 @@ def test_document_includes_envelope_context(backend):
     workflow, _, _, doc, _ = backend
     doc["envelope"] = {"id": "envelope1", "name": "Example"}
     assert workflow.document("doc1")["envelope"] == doc["envelope"]
+
+
+def test_sequential_certificate_pricing_preserves_steps(backend):
+    workflow, events, _, _, _ = backend
+    certificate = replace(
+        RECIPIENT, verification_method="DigitalCertificate", government_id="10000098744"
+    )
+    second = replace(RECIPIENT, email="next@example.invalid", step=2)
+    workflow.estimate("doc1", [certificate, second])
+    assert [r["step"] for r in json.loads(events[-1][2])["signers"]] == [1, 2]
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "another"}, {"is_closed": True}, {"assignment": {}},
+])
+def test_unavailable_upload_cannot_create_contacts_or_invites(backend, change):
+    workflow, events, records, doc, _ = backend
+    doc.update(change)
+    with pytest.raises((ValueError, ConnectionError)):
+        workflow.send("doc1", [RECIPIENT], max_total_credits=0)
+    assert not records and all(m == "GET" for m, _, _ in events)
+
+
+def test_completed_signer_cannot_receive_a_reminder(backend):
+    workflow, events, _, doc, _ = backend
+    workflow.send("doc1", [RECIPIENT], max_total_credits=0)
+    signer, _ = workflow.resend("doc1", "signer1", estimate_only=True)
+    doc["assignment"]["signers"][0]["completed"] = True
+    with pytest.raises(ValueError, match="assinou"):
+        workflow.resend("doc1", "signer1", confirmed=signer)
+    assert not any(p.endswith("/resend") for _, p, _ in events)
+
+
+@pytest.mark.parametrize("frequency", ["daily", "weekly"])
+def test_dual_capacity_invitation_and_readback(backend, frequency):
+    workflow, events, _, doc, _ = backend
+    recipient = replace(RECIPIENT, capacities=("Party", "Witness"))
+    prepared = workflow.prepare(PDF, "example.pdf", [recipient])
+    price = json.loads(events[-1][2])
+    assert price == {"method": "virtual", "signers": [recipient.pricing()]}
+    workflow.send(prepared["document_id"], [recipient], reminder=frequency, scroll=True,
+                  max_total_credits=prepared["estimate"]["total_credits"])
+    assert sum(p.endswith("/signers") and m == "POST" for m, p, _ in events) == 1
+    body = json.loads(events[-1][2])
+    assert body["reminder"] == frequency and body["require_scroll_to_end"] is True
+    assert body["max_total_credits"] == 0
+    assert body["signers"] == [
+        {"id": "signer1", **recipient.pricing(), "sign_as": role}
+        for role in recipient.capacities
+    ]
+    doc["capacities"] = [
+        {"signer_id": "other", "sign_as": "Sign"},
+        {"signer_id": "signer1", "sign_as": "Party"},
+        {"signer_id": "signer1", "sign_as": "Witness"},
+    ]
+    workflow.oauth.tokens["scope"] = "documents:read"
+    assert workflow.signer_capacities("doc1", "signer1") == ["Party", "Witness"]
+    assert events[-1] == ("GET", "documents/doc1/signer-capacities", b"")
+    with pytest.raises(ValueError, match="Papéis"):
+        workflow.signer_capacities("doc1", "unknown")
+
+
+@pytest.mark.parametrize("roles", [
+    ("Missing",), ("Party", "Party"), ("Sign", "Witness", "Party"), "Sign",
+])
+def test_invalid_roles_fail_before_upload(backend, roles):
+    workflow, events, _, _, _ = backend
+    with pytest.raises(ValueError, match="papéis"):
+        workflow.prepare(PDF, "example.pdf", [replace(RECIPIENT, capacities=roles)])
+    assert not events
+
+
+@pytest.mark.parametrize("options", [
+    {"reminder": "hourly"}, {"reminder": "weekly"}, {"scroll": "false"},
+])
+def test_invalid_signing_options_never_write(backend, options):
+    workflow, events, _, _, _ = backend
+    mobile = replace(
+        RECIPIENT, verification_method="Whatsapp", whatsapp_phone_number="+15555550100"
+    )
+    with pytest.raises(ValueError, match="lembrete|Lembretes"):
+        workflow.send("doc1", [mobile], max_total_credits=0, **options)
+    assert not events
+
+
+def test_resend_negative_result_is_reported_without_replay(backend):
+    workflow, events, _, doc, _ = backend
+    workflow.send("doc1", [RECIPIENT], max_total_credits=0)
+    doc["is_sent"] = False
+    with pytest.raises(ValueError, match="não confirmado"):
+        workflow.resend("doc1", "signer1", confirmed=doc["assignment"]["signers"][0])
+    assert sum(p.endswith("/resend") for _, p, _ in events) == 1

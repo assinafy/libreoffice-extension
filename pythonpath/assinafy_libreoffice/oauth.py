@@ -229,15 +229,12 @@ class OAuth:
 
     def access_token(self, force=False):
         with self.lock:
-            if not force and usable(self.tokens):
-                return self.tokens["access_token"]
-            stored = self.load()
-            if stored.get("refresh_token") != self.tokens.get("refresh_token"):
-                # Another holder rotated the connection, retiring our refresh token: use its tokens.
-                self.tokens = stored
-                if usable(stored):
-                    return stored["access_token"]
-            current = self.tokens
+            # Another holder may have rotated or revoked even an unexpired access token.
+            current = self.load()
+            rotated = current.get("refresh_token") != self.tokens.get("refresh_token")
+            self.tokens = current
+            if (not force or rotated) and usable(current):
+                return current["access_token"]
             old = current.get("refresh_token")
             if not old:
                 raise ConnectionError("Conecte sua conta Assinafy nas configurações.")
@@ -260,9 +257,12 @@ class OAuth:
             return result["access_token"]
 
     def require(self, scope):
-        self.access_token()
-        if scope not in self.tokens.get("scope", "").split():
-            raise ConnectionError("Autorize a permissão " + scope + " conectando novamente.")
+        """Return the access token whose actual grant includes the requested scope."""
+        with self.lock:
+            token = self.access_token()
+            if scope not in self.tokens.get("scope", "").split():
+                raise ConnectionError("Autorize a permissão " + scope + " conectando novamente.")
+            return token
 
     def disconnect(self):
         with self.lock:
