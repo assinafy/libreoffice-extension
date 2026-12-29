@@ -2,10 +2,10 @@
 
 The [live API reference](https://api.assinafy.com.br/v1/docs) and its
 [OpenAPI document](https://api.assinafy.com.br/v1/docs/openapi.json) define the
-wire contract. The extension bundles the published Assinafy Python SDK 2.10.1.
+wire contract. The extension bundles the published Assinafy Python SDK 2.12.0.
 Every SDK resource method includes request and response documentation in its
 docstring; the complete SDK reference is in the
-[official repository](https://github.com/assinafy/python-sdk/tree/v2.10.1).
+[official repository](https://github.com/assinafy/python-sdk/tree/v2.12.0).
 
 ## Runtime and boundaries
 
@@ -44,7 +44,8 @@ returns control to LibreOffice without invoking the next operation.
 `App.busy` runs network calls in a worker while the dialog is open.
 `Workflow.call` checks scopes and uses the selected account for SDK requests.
 `App.record` writes only local document ID, environment and operation status
-to the profile's private `assinafy/history.json` file. The recent-document
+to the profile's private `assinafy/history.json` file. A failure to write it
+never blocks or changes an operation. The recent-document
 list comes from the API. A failed operation with a known document ID shows
 that ID for recovery. `send_flow` returns one of the following local results.
 
@@ -58,10 +59,10 @@ The remaining helpers are local operations and make no API requests.
 | --- | --- |
 | `assinafy_addon` | `command_of` extracts a protocol command. `ProtocolHandler` advertises, enables and dispatches registered commands for the invoking frame. |
 | `config` | `load_config` reads public deployment JSON or uses the built-in defaults. `Config.validate` checks the public ID and return URL. `write_private` atomically replaces profile history with owner-only permissions. |
-| `oauth` | `challenge` derives the S256 challenge. `decode_tokens` reads the password container's JSON object. `usable` reserves 60 seconds for expiry. `require` returns the scoped access token. `close` releases the HTTP client. |
-| `ui` | `application` shares one `App` per process. `run` guards against nested dispatch. `service` and `prop` construct UNO services and properties. `Dialog` captures field values before disposal. `Action`, `Shown`, `Callback` and `post` deliver events. `box` defaults to No for questions. `error` adds a known document ID. `role_names` translates capacity codes. |
-| `workflow` | `validate_request`, `Recipient.validate`, `validate_pdf`, `validate_cost` and `require_id` reject invalid inputs. `can_resume` tests upload state. `Recipient.channel`, `pricing`, `contact_changes` and `assignment_rows` produce the values below. `error_message` translates failures. |
-| `contracts` and `validation` | `parse_term` converts native text to a typed term or null. `contract_timestamp` requires the edited object's timestamp. `validate_taxpayer_id` checks CPF and CNPJ digits. |
+| `oauth` | `challenge` derives the S256 challenge. `decode_tokens` reads the password container's JSON object and treats an unreadable one as disconnected. `usable` reserves 60 seconds for expiry. `require` returns the scoped access token. `close` releases the HTTP client. |
+| `ui` | `application` shares one `App` per process. `run` guards against nested dispatch. `service` and `prop` construct UNO services and properties. `Dialog` captures field values before disposal. `Action`, `Shown`, `Callback` and `post` deliver events. `box` defaults to No for questions. `error` adds a known document ID. `role_names` translates capacity codes. `base_name` drops a file extension. `Dialog.submit` validates before closing, so invalid input or a missing connection keeps the form. |
+| `workflow` | `validate_request`, `Recipient.validate`, `validate_pdf`, `validate_cost` and `require_id` reject invalid inputs. `can_resume` tests upload state. `Recipient.channel`, `pricing`, `contact_changes` and `assignment_rows` produce the values below. `SendOptions` holds the creation options. `Workflow.create` repeats a lost creation under its key. `error_message` translates failures. |
+| `contracts` and `validation` | `parse_term` converts native text to a typed term or null. `auto_renews` reads the flag even when an amendment returns it as text. `contract_timestamp` requires the edited object's timestamp. `validate_taxpayer_id` checks CPF and CNPJ digits. |
 
 ## Connection
 
@@ -178,6 +179,28 @@ A conflict such as
 requires a new read. For 403, reconnect on `InsufficientScope`, check the plan
 on `PlanRestricted` and reduce the signer count on `FreePlanSignerLimit`.
 On 429, wait for the number of seconds in `Retry-After` before trying again.
+`FreePlanEmailLimit` means the free plan's daily invitations are used up; the
+document is kept and can be resumed. `FreePlanEmailLimitExceeded` means one send
+is larger than the whole daily limit, so reduce its signers instead of waiting.
+A 400 without `errors` shows the API's own `message`.
+
+### Recovering a lost creation
+
+Document upload, signer creation and assignment creation send a new
+`Idempotency-Key` for each operation. When the network fails before a response
+arrives, `Workflow.create` repeats the request once with the same key. The API
+returns what the first request created and neither creates nor charges again.
+
+```text
+POST /v1/documents/{documentId}/assignments
+Idempotency-Key: 0f8fad5bd9cb469fa16570867728950e
+```
+
+`409/IdempotencyKeyInUse` means the first request is still running, so read the
+document before trying again. HTTP refusals are never repeated. The key is
+honored only when the token also has `documents:read`, which the extension
+always requires. Updates, contract writes, resends and deletions are never
+repeated.
 
 | SDK method | Request | SDK return |
 | --- | --- | --- |
@@ -186,13 +209,13 @@ On 429, wait for the number of seconds in `Retry-After` before trying again.
 | `documents.get(id, expand="envelope")` | `GET /documents/{id}?expand=envelope` with no body | Document including assignment, signers and the envelope name and ID when present. |
 | `documents.signer_capacities(id)` | `GET /documents/{id}/signer-capacities` with no body | Ordered array of `{"signer_id":"signer-id","sign_as":"Witness"}`, or `[]` before assignment. |
 | `documents.notification_history(id)` | `GET /documents/{id}/notification-history` with no body | Array of signer histories with delivery and opening times, or `[]` before assignment. |
-| `documents.upload(source)` | `POST /accounts/{accountId}/documents`; multipart `file` containing PDF bytes and filename | Document; its ID is saved immediately. |
+| `documents.upload(source, idempotency_key=...)` | `POST /accounts/{accountId}/documents`; multipart `file` containing PDF bytes and filename | Document; its ID is saved immediately. |
 | `documents.wait_until_ready(id, timeout=90, poll_interval=2)` | Repeated document GET requests | Document when processing finishes; raises on terminal failure or timeout. |
 | `assignments.estimate_cost(id, payload)` | `POST /documents/{id}/assignments/estimate-cost`; pricing JSON below | CostEstimate below; creates no invitation. |
 | `signers.find_by_email(email)` | Paged `GET /accounts/{accountId}/signers?search=EMAIL&per-page=50&page=1`; no body | Exact case-insensitive Signer match, or `None`. |
-| `signers.create(payload)` | `POST /accounts/{accountId}/signers`; contact JSON below | Signer below. |
+| `signers.create(payload, idempotency_key=...)` | `POST /accounts/{accountId}/signers`; contact JSON below | Signer below. |
 | `signers.update(id, payload)` | `PUT /accounts/{accountId}/signers/{id}`; only missing `government_id` and/or `whatsapp_phone_number` | Updated Signer. Existing conflicting details stop the send. |
-| `assignments.create(id, payload)` | `POST /documents/{id}/assignments`; assignment JSON below | Assignment below; sends invitations and can consume credits. |
+| `assignments.create(id, payload, idempotency_key=...)` | `POST /documents/{id}/assignments`; assignment JSON below | Assignment below; sends invitations and can consume credits. |
 | `assignments.estimate_resend_cost(doc, assignment, signer)` | `POST /documents/{doc}/assignments/{assignment}/signers/{signer}/estimate-resend-cost`; no body | ResendCostEstimate below. |
 | `assignments.resend_notification(doc, assignment, signer)` | `PUT /documents/{doc}/assignments/{assignment}/signers/{signer}/resend`; no body | `{"is_sent":true,"document_id":"document-id","signer_id":"signer-id"}`. Uses the assignment's existing channel. |
 | `documents.download(id, artifact)` | `GET /documents/{id}/download/{artifact}`; no body | Raw bytes: PDF, or ZIP for `bundle`. |
@@ -367,7 +390,7 @@ send the following assignment.
 `expires_at` is omitted when unset; otherwise it must be an RFC 3339 timestamp
 at least one hour in the future and at most `2106-02-07T06:28:15Z` after
 applying the offset. The extension accepts 1–100 signers and a message up
-to 2,000 characters. Automatic reminders and required scrolling start off. An assignment can
+to 2,000 characters. Every delivery and signing option starts off. An assignment can
 succeed even when delivery fails. The following example shows a successful
 request for a WhatsApp invitation.
 
@@ -404,8 +427,13 @@ request for a WhatsApp invitation.
     }]
   }],
   "copy_receivers": [],
-  "items": [],
-  "summary": {"signer_count": 1, "completed_count": 0, "signers": []},
+  "items": [{
+    "id": "item-id", "page": null,
+    "signer": {"id": "signer-id", "full_name": "Example Signer", "email": "signer@example.invalid", "whatsapp_phone_number": "+15555550100", "government_id": null, "has_accepted_terms": false},
+    "field": {"id": "field-id", "name": "Virtual", "type": "virtual", "regex": null, "is_pre_defined": true, "is_active": true, "is_required": false, "is_standard": false, "is_read_only": false, "is_visible": true},
+    "display_settings": [], "value": null, "completed": false
+  }],
+  "summary": {"signer_count": 1, "completed_count": 0, "signers": [{"id": "signer-id", "full_name": "Example Signer", "email": "signer@example.invalid", "whatsapp_phone_number": "+15555550100", "government_id": null, "has_accepted_terms": false, "completed": false}]},
   "signing_urls": [{"signer_id": "signer-id", "url": null, "embedded": false}]
 }
 ```
@@ -452,8 +480,26 @@ Filter by `signer_id` and preserve both rows in order, for example
 The `Approve` capacity describes a signature on the certificate. It does
 not request a separate approval before signing.
 
-Both flags are creation options, omitted from the assignment estimate.
-`require_scroll_to_end` asks the hosted page to collect the signer's
+`SendOptions` holds the choices of the send form and adds only selected ones.
+
+| Form option | Field | Rules |
+| --- | --- | --- |
+| Lembretes por e-mail | `reminder` | `daily` or `weekly`. Paid plan and an Email invitation. |
+| Exigir rolagem até o fim | `require_scroll_to_end` | Any plan. |
+| Exigir imagem da assinatura | `require_signature_image` | Any plan. Certificate signers are exempt. |
+| Ocultar os signatários entre si | `hide_signers` | Paid plan. Refused with a `DigitalCertificate` signer. |
+| Ocultar também o número | `hide_signer_count` | Requires `hide_signers`. |
+
+The API checks `hide_signers` and `hide_signer_count` when pricing as well, so
+they are sent in both requests without changing the price. For example, the
+estimate and the creation both add `{"hide_signers":true,"hide_signer_count":true}`.
+The assignment then returns each selected key as `true` and omits the others.
+The remaining options are sent only on creation. All are fixed afterwards.
+
+With `require_signature_image`, a signer without a stored image receives
+`400/SignatureMissing` on the hosted page until they create one. With
+`hide_signers`, each signer's certified copy shows only their own signature. The
+sender still reads every signer. `require_scroll_to_end` asks the hosted page to collect the signer's
 declaration. A missing declaration returns `400/ScrollToEndRequired`.
 The desktop never declares scrolling on a signer's behalf.
 
@@ -761,8 +807,9 @@ polls on demand and registers no webhook or background scheduler.
    as `max_total_credits`, including zero. `409/CreditCeilingExceeded` requires
    another estimate and confirmation. Recheck expiration after resolving contacts,
    immediately before assignment creation. Cancel preserves the upload.
-5. After an uncertain send, inspect the document before trying again. Writes
-   never retry after network errors. A definite 401 permits one refresh and
+5. The three creations repeat once after a network error, with the same
+   `Idempotency-Key`. If that also fails, inspect the document before trying
+   again. No other write is repeated after a network error. A definite 401 permits one refresh and
    retry, with scopes checked again before the operation.
 6. Resume an unassigned upload by reviewing its original PDF and estimating
    again. `unassigned_document` checks for an existing assignment before
@@ -800,7 +847,7 @@ A member-deleted document returns 404.
 
 ## Envelopes and embedded signing
 
-These API resources are included in SDK 2.10.1. The four native commands manage
+These API resources are included in SDK 2.12.0. The four native commands manage
 individual documents and contracts; envelope management stays in the Assinafy
 application. Documents inside envelopes retain their assignments, artifacts and
 contract terms. `409/EnvelopeOpen` prevents individual deletion while their

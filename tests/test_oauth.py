@@ -361,18 +361,21 @@ def test_proxy_refusing_the_tunnel_keeps_the_current_token():
     assert "Verifique a rede" in error_message(exc.value)
 
 
-def test_discovery_failure_keeps_the_current_token():
+@pytest.mark.parametrize("answer", [
+    httpx.Response(503), httpx.Response(200, text="<html>blocked</html>"),
+])
+def test_discovery_failure_keeps_the_current_token(answer):
     posts, saved = [], []
 
     def upstream(request):
         if request.method == "GET":
-            return httpx.Response(503)
+            return answer
         posts.append(request)
         return httpx.Response(200, json=token_response())
 
     tokens = {"access_token": "expired", "expires_at": 0, "refresh_token": "current"}
     oauth = OAuth(CONFIG, saved.append, tokens, httpx.MockTransport(upstream))
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ConnectionError, match="Confira a rede"):
         oauth.access_token()
     assert not posts and not saved and oauth.tokens == tokens
     oauth.close()

@@ -4,7 +4,7 @@ import stat
 
 import pytest
 from assinafy_libreoffice.config import Config, load_config, write_private
-from assinafy_libreoffice.oauth import ConnectionError, decode_tokens
+from assinafy_libreoffice.oauth import decode_tokens
 
 
 def test_private_state_is_replaced_atomically_with_private_permissions(tmp_path):
@@ -46,5 +46,4 @@ def test_public_deployment_and_default_configuration(tmp_path):
 def test_stored_tokens_are_objects():
     assert decode_tokens("") == {}
     assert decode_tokens('{"access_token":"test-token"}') == {"access_token": "test-token"}
-    with pytest.raises(ConnectionError):
-        decode_tokens("[]")
+    assert decode_tokens("[]") == decode_tokens("not json") == {}

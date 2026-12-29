@@ -10,6 +10,7 @@ from assinafy import ApiError, AssinafyClient, AssinafyError
 from assinafy_libreoffice.oauth import ConnectionError, OAuth
 from assinafy_libreoffice.workflow import (
     Recipient,
+    SendOptions,
     Workflow,
     error_message,
     validate_pdf,
@@ -24,7 +25,7 @@ PDF = b"%PDF-1.7\nTest bytes"
 
 @pytest.fixture
 def backend(monkeypatch):
-    events, records = [], []
+    events, records, keys = [], [], []
     doc = {"id": "doc1", "account_id": "account1", "status": "metadata_ready", "assignment": None}
     failures = {}
     signer = {"id": "signer1", "full_name": RECIPIENT.full_name, "email": CONTACT,
@@ -33,10 +34,14 @@ def backend(monkeypatch):
     def request(req):
         path = req.url.path.removeprefix("/v1/")
         events.append((req.method, path, req.content))
+        keys.append((req.method, path, req.headers.get("Idempotency-Key")))
         assert req.headers["Authorization"] == "Bearer test-access"
         assert "X-Api-Key" not in req.headers
         if (req.method, path) in failures:
             problem = failures[(req.method, path)]
+            if isinstance(problem, list):
+                del failures[(req.method, path)]
+                problem = problem[0]
             if isinstance(problem, Exception):
                 raise problem
             return httpx.Response(problem, json={"status": problem})
@@ -89,6 +94,7 @@ def backend(monkeypatch):
     monkeypatch.setattr(httpx, "Client", client)
     oauth = OAuth(CONFIG, lambda _: None, {**token_response(), "expires_at": time.time() + 3600})
     workflow = Workflow(oauth, lambda *a: records.append(a), AssinafyClient)
+    workflow.test_keys = keys
     yield workflow, events, records, doc, failures
     oauth.close()
 
@@ -199,28 +205,54 @@ def test_contact_conflict_remains_actionable(backend):
     assert "outro nome" in error_message(exc.value)
 
 
-@pytest.mark.parametrize("status", ["uploaded", "sending", "check_status", "sent"])
-def test_history_failure_preserves_document_id_without_replaying(backend, status):
-    workflow, events, records, _, failures = backend
+def test_unwritable_local_history_never_blocks_or_mislabels_a_send(backend):
+    workflow, _, _, _, _ = backend
 
-    def record(document_id, value):
-        if value == status:
-            raise OSError("history unavailable")
-        records.append((document_id, value))
+    def record(*_):
+        raise OSError("history unavailable")
 
     workflow.record = record
-    if status == "check_status":
-        failures[("POST", "documents/doc1/assignments")] = httpx.ReadTimeout("interrupted")
+    assert workflow.prepare(PDF, "test.pdf", [RECIPIENT])["document_id"] == "doc1"
+    assert workflow.send("doc1", [RECIPIENT], max_total_credits=0)["id"] == "assignment1"
+    workflow.delete("doc1", confirmed_assignment="assignment1")
+
+
+@pytest.mark.parametrize("change,match", [
+    ({"is_closed": True}, "encerrado"), ({"account_id": "other"}, "workspace"),
+])
+def test_unavailable_document_never_sends_a_reminder(backend, change, match):
+    workflow, events, _, doc, _ = backend
+    workflow.send("doc1", [RECIPIENT], max_total_credits=0)
+    confirmed = dict(doc["assignment"]["signers"][0])
+    doc.update(change)
+    with pytest.raises((ValueError, ConnectionError), match=match):
+        workflow.resend("doc1", "signer1", confirmed=confirmed)
+    assert not any(path.endswith("/resend") for _, path, _ in events)
+
+
+def test_capacities_check_the_workspace_first(backend):
+    workflow, events, _, doc, _ = backend
+    doc["account_id"] = "other"
+    with pytest.raises(ConnectionError):
+        workflow.signer_capacities("doc1", "signer1")
+    assert not any("capacities" in path for _, path, _ in events)
+
+
+def test_deletion_is_recorded(backend):
+    workflow, _, records, _, _ = backend
+    workflow.delete("doc1")
+    assert records == [("doc1", "deleted")]
+
+
+def test_updated_contact_must_keep_its_id(backend):
+    workflow, events, _, doc, _ = backend
+    doc["contacts"] = [{"id": "signer1", "full_name": RECIPIENT.full_name, "email": CONTACT}]
+    doc["normalized"] = {"id": "another"}
     with pytest.raises(AssinafyError) as exc:
-        if status == "uploaded":
-            workflow.prepare(PDF, "test.pdf", [RECIPIENT])
-        else:
-            workflow.send("doc1", [RECIPIENT], max_total_credits=0)
-    assert exc.value.context["document_id"] == "doc1"
-    assert sum(path == "documents/doc1/assignments" for _, path, _ in events) <= 1
-    assert not any(method == "DELETE" for method, _, _ in events)
-    if status == "sending":
-        assert not any(method in {"POST", "PUT"} for method, _, _ in events)
+        workflow.send("doc1", [replace(RECIPIENT, government_id="10000098744")],
+                      max_total_credits=0)
+    assert "contato mudou" in error_message(exc.value)
+    assert not any(path.endswith("/assignments") for _, path, _ in events)
 
 
 def test_input_errors_are_actionable_before_upload(backend):
@@ -235,14 +267,36 @@ def test_input_errors_are_actionable_before_upload(backend):
         assert not events
 
 
-def test_ambiguous_send_is_not_replayed(backend):
+@pytest.mark.parametrize("path", [
+    "accounts/account1/documents", "accounts/account1/signers", "documents/doc1/assignments",
+])
+def test_lost_creation_is_recovered_once_with_the_same_key(backend, path):
+    workflow, events, _, _, failures = backend
+    failures[("POST", path)] = [httpx.ReadTimeout("response lost")]
+    workflow.prepare(PDF, "test.pdf", [RECIPIENT])
+    assert workflow.send("doc1", [RECIPIENT], max_total_credits=0)["id"] == "assignment1"
+    keys = [key for method, target, key in workflow.test_keys if (method, target) == ("POST", path)]
+    assert len(keys) == 2 and keys[0] and keys[0] == keys[1]
+    every = [key for method, _, key in workflow.test_keys if key]
+    assert len(every) == 4 and len(set(every)) == 3
+
+
+def test_refused_creation_is_not_repeated(backend):
+    workflow, events, _, _, failures = backend
+    failures[("POST", "accounts/account1/documents")] = 503
+    with pytest.raises(ApiError):
+        workflow.prepare(PDF, "test.pdf", [RECIPIENT])
+    assert sum(method == "POST" for method, _, _ in events) == 1
+
+
+def test_send_reports_the_document_after_a_repeated_failure(backend):
     workflow, events, records, _, failures = backend
     failures[("POST", "documents/doc1/assignments")] = httpx.ReadTimeout("private details")
     with pytest.raises(AssinafyError) as exc:
         workflow.send("doc1", [RECIPIENT], max_total_credits=0)
     assert exc.value.context["document_id"] == "doc1"
     assert records[-1] == ("doc1", "check_status")
-    assert sum(path == "documents/doc1/assignments" for _, path, _ in events) == 1
+    assert sum(path == "documents/doc1/assignments" for _, path, _ in events) == 2
 
 
 def test_workspace_boundary_and_path_validation(backend):
@@ -506,6 +560,7 @@ def test_resend_requires_confirmed_destination(backend):
     ("DocumentNotReady", "documento não permite"), ("OtherConflict", "recurso mudou"),
     ("DocumentAssigned", "recebeu um envio"),
     ("CreditCeilingExceeded", "custo aumentou"),
+    ("IdempotencyKeyInUse", "ainda processa"),
 ])
 def test_conflicts_explain_the_affected_resource(code, expected):
     assert expected in error_message(ApiError("Conflict", 409, {"code": code}))
@@ -646,6 +701,19 @@ def test_api_refusals_explain_recovery():
     assert "plano" in error_message(ApiError("Plan", 403, {"code": "PlanRestricted"}))
     assert "Reconecte" in error_message(ApiError("Scope", 403, {"code": "InsufficientScope"}))
     assert "e-mail" in error_message(ApiError("Invalid", 400, {"code": "InvalidEmail"}))
+    assert "Reduza" in error_message(
+        ApiError("Limit", 429, {"code": "FreePlanEmailLimitExceeded"}, headers={"Retry-After": "9"})
+    )
+    limit = {"code": "FreePlanEmailLimit"}
+    assert "20 h" in error_message(ApiError("Limit", 429, limit, headers={"Retry-After": "70615"}))
+    assert "mais tarde" in error_message(ApiError("Limit", 429, limit))
+    assert "desativada" in error_message(
+        ApiError("Member", 403, {"code": "InactiveWorkspaceMember"})
+    )
+    assert "Aguarde 2 minutos" in error_message(
+        ApiError("Aguarde 2 minutos", 400, {"message": "Aguarde 2 minutos"})
+    )
+    assert "Dados recusados" in error_message(ApiError("API request failed", 400, {}))
 
 
 def test_document_includes_envelope_context(backend):
@@ -692,7 +760,8 @@ def test_dual_capacity_invitation_and_readback(backend, frequency):
     prepared = workflow.prepare(PDF, "example.pdf", [recipient])
     price = json.loads(events[-1][2])
     assert price == {"method": "virtual", "signers": [recipient.pricing()]}
-    workflow.send(prepared["document_id"], [recipient], reminder=frequency, scroll=True,
+    workflow.send(prepared["document_id"], [recipient],
+                  options=SendOptions(frequency, scroll=True),
                   max_total_credits=prepared["estimate"]["total_credits"])
     assert sum(p.endswith("/signers") and m == "POST" for m, p, _ in events) == 1
     body = json.loads(events[-1][2])
@@ -726,14 +795,39 @@ def test_invalid_roles_fail_before_upload(backend, roles):
 
 @pytest.mark.parametrize("options", [
     {"reminder": "hourly"}, {"reminder": "weekly"}, {"scroll": "false"},
+    {"signature_image": 1}, {"hide_signer_count": True},
 ])
 def test_invalid_signing_options_never_write(backend, options):
     workflow, events, _, _, _ = backend
     mobile = replace(
         RECIPIENT, verification_method="Whatsapp", whatsapp_phone_number="+15555550100"
     )
-    with pytest.raises(ValueError, match="lembrete|Lembretes"):
-        workflow.send("doc1", [mobile], max_total_credits=0, **options)
+    with pytest.raises(ValueError, match="lembrete|Lembretes|ocultar"):
+        workflow.send("doc1", [mobile], max_total_credits=0, options=SendOptions(**options))
+    assert not events
+
+
+def test_privacy_and_signature_image_are_priced_and_sent(backend):
+    workflow, events, _, _, _ = backend
+    options = SendOptions(signature_image=True, hide_signers=True, hide_signer_count=True)
+    workflow.prepare(PDF, "example.pdf", [RECIPIENT], options=options)
+    hidden = {"hide_signers": True, "hide_signer_count": True}
+    assert json.loads(events[-1][2]) == {
+        "method": "virtual", "signers": [RECIPIENT.pricing()], **hidden,
+    }
+    workflow.send("doc1", [RECIPIENT], options=options, max_total_credits=0)
+    body = json.loads(events[-1][2])
+    assert body.items() >= {"require_signature_image": True, **hidden}.items()
+    assert not {"reminder", "require_scroll_to_end"} & body.keys()
+
+
+def test_hidden_signers_refuse_certificates_before_upload(backend):
+    workflow, events, _, _, _ = backend
+    certificate = replace(
+        RECIPIENT, verification_method="DigitalCertificate", government_id="10000098744"
+    )
+    with pytest.raises(ValueError, match="certificado"):
+        workflow.prepare(PDF, "a.pdf", [certificate], options=SendOptions(hide_signers=True))
     assert not events
 
 

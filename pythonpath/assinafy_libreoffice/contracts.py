@@ -29,6 +29,11 @@ def contract_timestamp(current):
     return stamp
 
 
+def auto_renews(terms):
+    """Read the flag of a contract or of an amendment, whose terms may hold it as text."""
+    return str(terms.get("auto_renew")).lower() in {"true", "1"}
+
+
 def parse_term(text, kind):
     """Parse a native field; blank means an explicit clear, never an omitted edit."""
     text = text.strip()

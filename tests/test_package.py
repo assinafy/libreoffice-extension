@@ -1,6 +1,6 @@
 import ast
 import json
-import os
+import re
 import runpy
 import tomllib
 import zipfile
@@ -108,12 +108,13 @@ def test_editable_or_local_sdk_rejected_before_replacing_output(tmp_path, monkey
     assert output.read_bytes() == b"existing release"
 
 
-def test_source_contains_no_live_test_contacts():
-    private_values = [
-        value.strip().casefold()
-        for value in os.environ.get("ASSINAFY_TEST_RECIPIENTS", "").split(",")
-        if value.strip()
-    ]
-    for folder in (Path("pythonpath"), Path("tests"), Path("scripts")):
-        for path in folder.rglob("*.py"):
-            assert not any(token in path.read_text().casefold() for token in private_values)
+def test_repository_text_contains_only_reserved_addresses():
+    root = Path(__file__).resolve().parents[1]
+    folders = ("pythonpath", "tests", "scripts", "docs", "web", ".github")
+    files = [p for folder in folders for p in (root / folder).rglob("*")]
+    files += [root / name for name in ("README.md", "pyproject.toml", "description.txt")]
+    texts = [p for p in files if p.suffix in {".py", ".md", ".js", ".yml", ".toml", ".txt"}]
+    assert len(texts) > 15
+    for path in texts:
+        for domain in re.findall(r"[\w.+-]+@([\w-]+(?:\.[\w-]+)+)", path.read_text("utf-8")):
+            assert domain.endswith(".invalid"), (path.name, domain)

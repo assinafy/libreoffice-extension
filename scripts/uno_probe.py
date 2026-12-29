@@ -45,7 +45,15 @@ def check_native(ctx, profile, output):
     installed = next(Path(profile).rglob("assinafy_libreoffice/ui.py")).parent.parent
     sys.path.insert(0, str(installed))
     from assinafy.types import SIGNER_CAPACITIES
-    from assinafy_libreoffice.ui import CAPACITIES, App, Dialog, Recipient, Shown
+    from assinafy_libreoffice.ui import (
+        CAPACITIES,
+        SEND_FLAGS,
+        App,
+        Dialog,
+        Recipient,
+        SendOptions,
+        Shown,
+    )
 
     assert CAPACITIES.keys() == SIGNER_CAPACITIES
 
@@ -107,15 +115,17 @@ def check_native(ctx, profile, output):
         real_preview, real_box, real_flow = app.preview, app.box, app.send_flow
         account = {"id": "test-workspace", "name": "Test workspace"}
         estimate = {"has_sufficient_resources": True, "total_credits": 0}
+        options = SendOptions("weekly", scroll=True, hide_signers=True)
 
         def prepare(pdf, *args):
             assert pdf == reviewed[-1], "Upload must use exactly the reviewed PDF"
+            assert args[-1] is options
             events.append("upload")
             return {"document_id": "test-document", "estimate": estimate}
 
-        def send(*args, max_total_credits, reminder, scroll):
+        def send(*args, max_total_credits):
             assert max_total_credits == estimate["total_credits"]
-            assert reminder == "weekly" and scroll is True
+            assert args[-1] is options
             assert args[1][0].capacities == ("Party", "Witness")
             events.append("send")
             return {"id": "test-assignment"}
@@ -151,15 +161,17 @@ def check_native(ctx, profile, output):
                 def box(text, query=False, error=False, answers=confirmations):
                     if query:
                         assert "Parte, Testemunha" in text and "Semanais" in text
-                        assert "rolagem até o fim: sim" in text
+                        assert "antes de assinar: sim" in text
+                        assert "entre si (plano pago): sim" in text
+                        assert "número de signatários: não" in text
                     if query and "canais indicados" in text:
                         assert "Notificação:" in text and "Email" in text
                     return next(answers) if query else True
 
                 app.box = box
                 result = app.send_flow(
-                    [recipient], doc=doc, document_id="test-document" if resume else None,
-                    reminder="weekly", scroll=True,
+                    [recipient], options=options, doc=doc,
+                    document_id="test-document" if resume else None,
                 )
                 assert result["status"] == expected and events == calls, (result, events)
             events.clear()
@@ -169,9 +181,8 @@ def check_native(ctx, profile, output):
             result = app.send_flow([recipient], document_id="test-document")
             assert result == {"status": "prepared", "document_id": "test-document"}
             assert len(errors) == 1 and "test-document" in errors[0] and not events
-            app.send_flow = lambda recipients, *args, **kwargs: kwargs
-            options = app.compose()
-            assert options["reminder"] == "daily" and options["scroll"] is True
+            app.send_flow = lambda *args, **kwargs: args
+            assert app.compose()[-1] == SendOptions("daily", True, True, True, True)
         finally:
             app.send_flow = real_flow
             app.workflow = None
@@ -193,6 +204,7 @@ def check_native(ctx, profile, output):
         }
         doc = {
             "id": "test-document", "name": "Test PDF", "status": "pending_signature",
+            "artifacts": {"original": "url", "certificated": "url", "pades": "url"},
             "envelope": {"id": "envelope1", "name": "Test envelope"},
             "assignment": {"id": "test-assignment", "signers": [signer, {
                 "id": "certificate-signer", "verification_method": "DigitalCertificate",
@@ -269,6 +281,82 @@ def check_native(ctx, profile, output):
             app.workflow = None
             Dialog.button, Dialog.execute, app.box = real_button, complete_dialog, real_box
 
+    def check_invalid_form_stays_open():
+        errors, buttons = [], {}
+        real_button = Dialog.button
+
+        def button(dialog, name, *args, **kwargs):
+            if name == "add":
+                buttons[name] = kwargs["fn"]
+            return real_button(dialog, name, *args, **kwargs)
+
+        def execute(dialog):
+            def actions():
+                assert dialog.controls["name"].getModel().Text == "Test Recipient"
+                try:
+                    buttons["add"]()
+                except ValueError as exc:
+                    errors.append(str(exc))
+                assert dialog.controls["name"].getModel().Text == "Test Recipient"
+                dialog.controls["email"].Text = "recipient" + "@" + "example.invalid"
+                buttons["add"]()
+
+            dialog.controls["name"].Text = "Test Recipient"
+            dialog.controls["email"].Text = "invalid"
+            listener = Shown(lambda: app.post(actions))
+            dialog.control.addWindowListener(listener)
+            dialog.listeners.append(listener)
+            return real_execute(dialog)
+
+        Dialog.button, Dialog.execute = button, execute
+        try:
+            assert app.recipient_dialog().full_name == "Test Recipient"
+            assert len(errors) == 1 and "e-mail" in errors[0], errors
+        finally:
+            Dialog.button, Dialog.execute = real_button, complete_dialog
+
+    def check_failed_connection_keeps_recipients():
+        shown, sent, buttons = [], [], {}
+        real_button, real_error = Dialog.button, app.error
+        real_recipient, real_flow = app.recipient_dialog, app.send_flow
+        recipient = Recipient("Test Recipient", "recipient" + "@" + "example.invalid")
+
+        def account_info():
+            if not shown:
+                raise ValueError("Connect first")
+            return {"id": "test-workspace"}
+
+        def button(dialog, name, *args, **kwargs):
+            control = real_button(dialog, name, *args, **kwargs)
+            if name in {"add", "continue"}:
+                buttons[name] = dialog.listeners[-1].fn
+            return control
+
+        def execute(dialog):
+            if "waiting" in dialog.controls:
+                return real_execute(dialog)
+
+            def actions():
+                for name in ("add", "continue", "continue"):
+                    buttons[name]()
+
+            listener = Shown(lambda: app.post(actions))
+            dialog.control.addWindowListener(listener)
+            dialog.listeners.append(listener)
+            return real_execute(dialog)
+
+        app.workflow = SimpleNamespace(account_info=account_info)
+        app.error = lambda exc: shown.append(str(exc))
+        app.recipient_dialog = lambda: recipient
+        app.send_flow = lambda recipients, *args, **kwargs: sent.append(list(recipients))
+        Dialog.button, Dialog.execute = button, execute
+        try:
+            app.compose()
+            assert shown == ["Connect first"] and sent == [[recipient]], (shown, sent)
+        finally:
+            Dialog.button, Dialog.execute, app.error = real_button, complete_dialog, real_error
+            app.recipient_dialog, app.send_flow, app.workflow = real_recipient, real_flow, None
+
     def check_contract_forms():
         updates = []
         real_box = app.box
@@ -296,6 +384,7 @@ def check_native(ctx, profile, output):
             (pending | {"terms": {"value": 100, "auto_renew": True}}, None, {},
              {"auto_renew": 2}, True, 1, {"auto_renew": None, "updated_at": stamp}),
             (pending, None, {}, {}, True, 1, None),
+            (pending | {"terms": {"value": "100", "auto_renew": "0"}}, None, {}, {}, True, 1, None),
         ]
         for relation in ("amendment", "renewal", "termination"):
             link = {"parent_document_id": "root-document", "relation_type": relation}
@@ -435,10 +524,11 @@ def check_native(ctx, profile, output):
                     roles.index("Witness") + 1,
                 )
         if "reminder" in dialog.controls:
-            assert dialog.controls["scroll"].getModel().State == 0
             assert dialog.controls["reminder"].getModel().SelectedItems == (0,)
             dialog.controls["reminder"].getModel().SelectedItems = (1,)
-            dialog.controls["scroll"].getModel().State = 1
+            for name in SEND_FLAGS:
+                assert dialog.controls[name].getModel().State == 0
+                dialog.controls[name].getModel().State = 1
         timer = threading.Timer(0.25, lambda: dialog.control.endDialog(result))
         listener = Shown(timer.start)
         dialog.control.addWindowListener(listener)
@@ -519,6 +609,8 @@ def check_native(ctx, profile, output):
                         assert not recipient.capacities
                         assert recipient.pricing()["notification_methods"] == [channel]
                         assert recipient.whatsapp_phone_number == "+15555550100"
+                    check_invalid_form_stays_open()
+                    check_failed_connection_keeps_recipients()
                     print("Checking settings", flush=True)
                     app.settings()
                     print("Checking search thread and pagination", flush=True)

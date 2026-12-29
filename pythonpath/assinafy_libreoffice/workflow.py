@@ -7,8 +7,9 @@ import re
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
-from assinafy import ApiError, AssinafyClient, AssinafyError, ValidationError
+from assinafy import ApiError, AssinafyClient, AssinafyError, NetworkError, ValidationError
 from assinafy.types import SIGNER_CAPACITIES
 from assinafy.utils import (
     validate_credit_ceiling,
@@ -114,16 +115,55 @@ class Recipient:
         return [signer | {"sign_as": role} for role in self.capacities] or [signer]
 
 
-def validate_request(recipients, message="", expires_at=None, *, reminder=None, scroll=False):
+@dataclass(frozen=True)
+class SendOptions:
+    """Choices fixed when the assignment is created; every one starts off."""
+
+    reminder: str | None = None
+    scroll: bool = False
+    signature_image: bool = False
+    hide_signers: bool = False
+    hide_signer_count: bool = False
+
+    def privacy(self):
+        """Return the selected options that the API also checks when pricing."""
+        return {key: True for key in ("hide_signers", "hide_signer_count") if getattr(self, key)}
+
+    def payload(self):
+        """Return only the selected assignment options."""
+        selected = {
+            "reminder": self.reminder,
+            "require_scroll_to_end": self.scroll,
+            "require_signature_image": self.signature_image,
+        }
+        return {key: value for key, value in selected.items() if value} | self.privacy()
+
+    def validate(self, recipients):
+        flags = (self.scroll, self.signature_image, self.hide_signers, self.hide_signer_count)
+        if self.reminder not in (None, "daily", "weekly") or any(
+            not isinstance(flag, bool) for flag in flags
+        ):
+            raise ValueError("Confira as opções de lembrete e assinatura.")
+        if self.reminder and not any(r.channel == "Email" for r in recipients):
+            raise ValueError("Lembretes automáticos exigem pelo menos um convite por e-mail.")
+        if self.hide_signer_count and not self.hide_signers:
+            raise ValueError("Para ocultar o número de signatários, oculte também os signatários.")
+        if self.hide_signers and any(
+            r.verification_method == "DigitalCertificate" for r in recipients
+        ):
+            raise ValueError("Envios com certificado digital não permitem ocultar signatários.")
+
+
+NO_OPTIONS = SendOptions()
+
+
+def validate_request(recipients, message="", expires_at=None, options=NO_OPTIONS):
     """Validate the native virtual assignment before upload and before submission."""
     if not recipients or len(recipients) > 100:
         raise ValueError("Informe entre 1 e 100 signatários.")
     if not isinstance(message, str) or len(message) > 2000:
         raise ValueError("A mensagem deve ter até 2000 caracteres.")
-    if reminder not in (None, "daily", "weekly") or not isinstance(scroll, bool):
-        raise ValueError("Confira as opções de lembrete e leitura.")
-    if reminder and not any(r.channel == "Email" for r in recipients):
-        raise ValueError("Lembretes automáticos exigem pelo menos um convite por e-mail.")
+    options.validate(recipients)
     try:
         validate_datetime(expires_at, "expires_at", allow_none=True)
     except ValidationError as exc:
@@ -194,6 +234,7 @@ def error_message(error):
         )
     if isinstance(error, ApiError):
         code = error.code
+        message = isinstance(error.response_data, dict) and error.response_data.get("message")
         if error.status_code == 409:
             return {
                 "ContractChanged": "O contrato mudou. Atualize e confirme novamente.",
@@ -202,6 +243,7 @@ def error_message(error):
                 "EnvelopeOpen": "O envelope ainda está aberto. Consulte-o antes de excluir.",
                 "DocumentNotReady": "O documento não permite esta operação. Atualize seu status.",
                 "CreditCeilingExceeded": "O custo aumentou. Consulte o custo e confirme novamente.",
+                "IdempotencyKeyInUse": "A Assinafy ainda processa o pedido. Atualize em instantes.",
             }.get(code, "O recurso mudou. Atualize seu status e confirme novamente.")
         if error.status_code == 400 and error.errors:
             return "Confira os dados:\n" + "\n".join(
@@ -213,18 +255,30 @@ def error_message(error):
                 "InvalidEmail": "Confira o endereço. A Assinafy não pôde entregar o e-mail.",
                 "InsufficientDocuments": "O workspace não tem documentos ou créditos suficientes.",
                 "InsufficientCredits": "Créditos insuficientes. Consulte o custo novamente.",
-            }.get(code, "Dados recusados. Confira destinatários, documento e permissões do plano.")
+            }.get(code) or (
+                f"A Assinafy recusou o pedido: {error}" if message
+                else "Dados recusados. Confira destinatários, documento e permissões do plano."
+            )
         if error.status_code == 403:
             return {
                 "InsufficientScope": "Reconecte a conta e autorize as permissões solicitadas.",
                 "PlanRestricted": "O plano do workspace não inclui o recurso solicitado.",
                 "FreePlanSignerLimit": "O envio excede o limite de signatários do plano gratuito.",
+                "InactiveWorkspaceMember": "Sua participação no workspace foi desativada.",
             }.get(code, "Operação não autorizada. Confira o workspace, as permissões e o plano.")
+        if code == "FreePlanEmailLimitExceeded":
+            return "O envio excede o limite diário de e-mails do plano gratuito. Reduza-o."
+        if code == "FreePlanEmailLimit":
+            hours = -(-(error.retry_after or 0) // 3600)
+            return "Limite diário de e-mails do plano gratuito atingido. " + (
+                f"Tente novamente em {hours} h." if hours else "Tente novamente mais tarde."
+            )
         if error.status_code == 429 and error.retry_after is not None:
             return f"Limite de requisições atingido. Aguarde {error.retry_after} segundos."
         return {
             401: "Sua autorização expirou. Reconecte a conta.",
             404: "O documento ou recurso não está disponível.",
+            410: "O documento ou recurso foi excluído.",
             429: "Limite de requisições atingido. Aguarde e tente novamente.",
         }.get(
             error.status_code, "A Assinafy está indisponível. Consulte o status antes de reenviar."
@@ -242,12 +296,9 @@ class Workflow:
         self.account = None
 
     def _record(self, document_id, status):
-        try:
+        """Keep local notes best effort: they must never block or mislabel an operation."""
+        with suppress(Exception):
             self.record(document_id, status)
-        except Exception as exc:
-            raise AssinafyError(
-                "Não foi possível atualizar o histórico local.", {"document_id": document_id}
-            ) from exc
 
     def client(self, *, write=False, **options):
         scope = "documents:write" if write else "documents:read"
@@ -276,6 +327,14 @@ class Workflow:
                     self.oauth.access_token(force=True)
             raise ConnectionError("Não foi possível selecionar o workspace autorizado.")
 
+    def create(self, action):
+        """Repeat a lost creation once under its key; the API then returns the first result."""
+        key = uuid4().hex
+        try:
+            return self.call(lambda c: action(c, key), write=True)
+        except NetworkError:
+            return self.call(lambda c: action(c, key), write=True)
+
     def account_info(self):
         self.call(lambda client: None)
         return self.account
@@ -300,9 +359,12 @@ class Workflow:
 
         return self.call(get)
 
-    def prepare(self, pdf, filename, recipients, message="", expires_at=None):
+    def prepare(
+        self, pdf, filename, recipients, message="", expires_at=None,
+        options=NO_OPTIONS,
+    ):
         validate_pdf(pdf)
-        validate_request(recipients, message, expires_at)
+        validate_request(recipients, message, expires_at, options)
         if (
             not isinstance(filename, str)
             or not filename.lower().endswith(".pdf")
@@ -310,16 +372,15 @@ class Workflow:
             or len(filename) > 255
         ):
             raise ValueError("Nome de arquivo PDF inválido.")
-        doc = self.call(
-            lambda c: c.documents.upload({"buffer": pdf, "file_name": filename}), write=True
-        )
+        source = {"buffer": pdf, "file_name": filename}
+        doc = self.create(lambda c, key: c.documents.upload(source, idempotency_key=key))
         document_id = require_id(doc)
         self._record(document_id, "uploaded")
         try:
             self.call(
                 lambda c: c.documents.wait_until_ready(document_id, timeout=90, poll_interval=2)
             )
-            estimate = self.estimate(document_id, recipients)
+            estimate = self.estimate(document_id, recipients, options)
         except Exception as exc:
             raise AssinafyError(
                 "Documento preservado para retomada.", {"document_id": document_id}
@@ -341,8 +402,8 @@ class Workflow:
             raise ValueError("O documento não pode receber um envio. Atualize o status.")
         return doc
 
-    def estimate(self, document_id, recipients):
-        validate_request(recipients)
+    def estimate(self, document_id, recipients, options=NO_OPTIONS):
+        validate_request(recipients, options=options)
         self.unassigned_document(document_id)
         return self.call(
             lambda c: c.assignments.estimate_cost(
@@ -350,6 +411,7 @@ class Workflow:
                 {
                     "method": "virtual",
                     "signers": [r.pricing() for r in recipients],
+                    **options.privacy(),
                 },
             ),
             write=True,
@@ -367,18 +429,18 @@ class Workflow:
                 raise ValueError("O contato mudou. Atualize e confirme novamente.")
         else:
             contact = recipient.contact_changes()
-            signer = self.call(lambda c: c.signers.create(contact), write=True)
+            signer = self.create(lambda c, key: c.signers.create(contact, idempotency_key=key))
         if recipient.contact_changes(signer):
             raise ValueError("O contato não contém os dados confirmados. Confira na Assinafy.")
         return require_id(signer)
 
     def send(
-        self, document_id, recipients, message="", expires_at=None, *,
-        max_total_credits, reminder=None, scroll=False,
+        self, document_id, recipients, message="", expires_at=None,
+        options=NO_OPTIONS, *, max_total_credits,
     ):
         """Create one confirmed assignment with the quoted spending limit."""
         validate_cost(max_total_credits)
-        validate_request(recipients, message, expires_at, reminder=reminder, scroll=scroll)
+        validate_request(recipients, message, expires_at, options)
         self.unassigned_document(document_id)
         self._record(document_id, "sending")
         try:
@@ -388,17 +450,16 @@ class Workflow:
             payload = {
                 "method": "virtual", "signers": signers, "message": message,
                 "max_total_credits": max_total_credits,
-                "reminder": reminder,
                 "expires_at": expires_at,
+                **options.payload(),
             }
-            if scroll:
-                payload["require_scroll_to_end"] = True
             validate_request(recipients, message, expires_at)
-            result = self.call(lambda c: c.assignments.create(document_id, payload), write=True)
+            result = self.create(
+                lambda c, key: c.assignments.create(document_id, payload, idempotency_key=key)
+            )
             require_id(result)
         except Exception as exc:
-            with suppress(Exception):
-                self.record(document_id, "check_status")
+            self._record(document_id, "check_status")
             raise AssinafyError(
                 "Consulte o documento antes de reenviar.", {"document_id": document_id}
             ) from exc

@@ -9,7 +9,7 @@ localmente e enviado à Assinafy somente após confirmação.
 1. Instale o LibreOffice 26.8 ou posterior com Python/UNO 3.11+. No Linux,
    instale também o provedor de scripts Python quando a distribuição o separar.
 2. Abra **Ferramentas → Gerenciador de extensões → Adicionar**, selecione
-   `assinafy-1.5.0.oxt` e reinicie o LibreOffice.
+   `assinafy-1.6.0.oxt` e reinicie o LibreOffice.
 3. Abra **Assinafy → Conectar conta** e clique em **Conectar**.
 
 O pacote já contém o SDK Assinafy e suas dependências. A rede deve permitir
@@ -78,7 +78,7 @@ Mensagem e expiração são opcionais. A expiração usa RFC 3339 com fuso, como
 apenas os dados ausentes. Se o nome, e-mail, CPF/CNPJ ou telefone salvo
 divergir do confirmado, corrija o contato na Assinafy antes de enviar.
 
-As duas opções abaixo começam desativadas. Confira a seleção antes de enviar.
+As opções abaixo começam desativadas. Confira a seleção antes de enviar.
 
 - Em **Lembretes por e-mail**, escolha a frequência diária ou semanal nos
   planos pagos. A Assinafy envia até cinco lembretes a quem recebeu o convite
@@ -87,6 +87,12 @@ As duas opções abaixo começam desativadas. Confira a seleção antes de envia
 - **Exigir rolagem até o fim antes de assinar** condiciona a assinatura à
   rolagem na página da Assinafy. A declaração fica na página de certificação.
   Ela não comprova que o signatário leu o conteúdo.
+- **Exigir imagem da assinatura** só permite assinar depois que o signatário
+  criar uma. Quem assina com certificado digital não precisa dela.
+- **Ocultar os signatários entre si**, nos planos pagos, deixa de mostrar a cada
+  um quem são os demais. Você continua vendo todos. Marque também **Ocultar
+  também o número de signatários** para omitir a quantidade. O texto do
+  documento não muda, e a opção não aceita signatários por certificado.
 
 ### 3. Revisar e enviar
 
@@ -95,7 +101,7 @@ mudar o arquivo original. Confira todas as páginas na prévia; no Calc, revise
 áreas de impressão e quebras. O limite é 25 MiB e 2.000 páginas.
 
 A primeira confirmação mostra workspace, arquivo, destinatários, métodos,
-canais, telefones, etapas, papéis, lembretes e rolagem. Aceitá-la envia o PDF e
+canais, telefones, etapas, papéis e opções do envio. Aceitá-la envia o PDF e
 consulta o custo sem criar convites. A segunda mostra também mensagem,
 expiração e créditos. Somente ao aceitá-la você cria o pedido de assinatura
 e envia notificações. A estimativa não reserva
@@ -129,8 +135,10 @@ Assinafy. A extensão exibe a situação, mas documento de identidade, selfie,
 decisão da revisão e chaves A1/A3 permanecem no fluxo hospedado.
 
 Depois de falha ou timeout, atualize o documento antes de repetir: a resposta
-pode ter se perdido após a operação. A extensão não repete escritas ambíguas e
-conserva o ID conhecido para recuperação.
+pode ter se perdido após a operação. No upload, no cadastro de contatos e no
+envio, a extensão repete uma vez com a mesma chave e recebe o resultado original,
+sem duplicar nem cobrar de novo. As demais escritas não são repetidas. O ID
+conhecido é conservado para recuperação.
 
 ### 5. Baixar ou excluir
 
@@ -206,6 +214,7 @@ webhooks e nunca altera endpoints do workspace.
 | Conexão não conclui | Mantenha o LibreOffice aberto, confira a rede e conecte novamente. |
 | Conexão não permanece | Configure uma senha mestra própria no LibreOffice. |
 | Recursos insuficientes | Confira plano e saldo; retome o documento preparado. |
+| Limite diário de e-mails | No plano gratuito, aguarde o prazo informado e retome o documento. |
 | PDF inesperado | Ajuste layout, impressão ou quebras e gere outra prévia. |
 | Timeout de envio | Atualize o status antes de repetir. |
 

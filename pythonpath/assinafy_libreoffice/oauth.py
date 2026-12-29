@@ -74,8 +74,14 @@ class OAuth:
 
     def discover(self):
         response = self.http.get(self.config.issuer + "/.well-known/oauth-authorization-server")
-        response.raise_for_status()
-        data = response.json()
+        try:
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPStatusError, ValueError) as exc:
+            raise ConnectionError(
+                "O serviço de autorização não respondeu corretamente. Confira a rede e tente "
+                "novamente."
+            ) from exc
         if not isinstance(data, dict):
             raise ConnectionError("Metadados OAuth inválidos.")
         expected = {
@@ -288,9 +294,9 @@ class OAuth:
 
 
 def decode_tokens(value):
-    if not value:
+    """Treat an unreadable record as disconnected, so the user can connect again."""
+    try:
+        data = json.loads(value or "{}")
+    except ValueError:
         return {}
-    data = json.loads(value)
-    if not isinstance(data, dict):
-        raise ConnectionError("Credenciais locais inválidas. Conecte novamente.")
-    return data
+    return data if isinstance(data, dict) else {}

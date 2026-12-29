@@ -15,12 +15,15 @@ from com.sun.star.awt.MessageBoxButtons import BUTTONS_OK, BUTTONS_YES_NO, DEFAU
 from com.sun.star.awt.MessageBoxType import ERRORBOX, INFOBOX, QUERYBOX
 from com.sun.star.document.MacroExecMode import NEVER_EXECUTE
 from com.sun.star.document.UpdateDocMode import NO_UPDATE
+from com.sun.star.ui.dialogs.TemplateDescription import FILESAVE_AUTOEXTENSION
 
 from .config import load_config, write_private
-from .contracts import RELATIONS, TERM_FIELDS, contract_timestamp, parse_term
+from .contracts import RELATIONS, TERM_FIELDS, auto_renews, contract_timestamp, parse_term
 from .oauth import OAuth, decode_tokens
 from .workflow import (
+    NO_OPTIONS,
     Recipient,
+    SendOptions,
     Workflow,
     can_resume,
     error_message,
@@ -61,10 +64,21 @@ CAPACITIES = {
     "Employee": "Empregado",
 }
 REMINDERS = {None: "Desativados", "daily": "Diários", "weekly": "Semanais"}
+SEND_FLAGS = {
+    "scroll": "Exigir rolagem até o fim antes de assinar",
+    "signature_image": "Exigir imagem da assinatura",
+    "hide_signers": "Ocultar os signatários entre si (plano pago)",
+    "hide_signer_count": "Ocultar também o número de signatários",
+}
 
 
 def role_names(roles):
     return ", ".join(CAPACITIES.get(role, role) for role in roles or ("Sign",))
+
+
+def base_name(title):
+    """Drop a file extension but keep the dots of a title such as "Contrato v1.2"."""
+    return re.sub(r"\.[A-Za-z][A-Za-z0-9]{1,4}$", "", title)
 
 
 def prop(name, value):
@@ -175,17 +189,30 @@ class Dialog:
             control.addActionListener(listener)
         return control
 
+    def submit(self, name, text, x, y, w, check):
+        """Close only when the input is valid, so a mistake never discards the form."""
+
+        def accept():
+            self.capture()
+            check()
+            self.control.endDialog(1)
+
+        return self.button(name, text, x, y, w, fn=accept)
+
+    def capture(self):
+        for name, control in self.controls.items():
+            model = control.getModel()
+            self.values[name] = {
+                key: model.getPropertyValue(key)
+                for key in ("Text", "StringItemList", "SelectedItems", "State")
+                if model.getPropertySetInfo().hasPropertyByName(key)
+            }
+
     def execute(self):
         self.control.createPeer(service(self.app.ctx, "awt.Toolkit"), self.app.parent())
         try:
             result = self.control.execute()
-            for name, control in self.controls.items():
-                model = control.getModel()
-                self.values[name] = {
-                    key: model.getPropertyValue(key)
-                    for key in ("Text", "StringItemList", "SelectedItems", "State")
-                    if model.getPropertySetInfo().hasPropertyByName(key)
-                }
+            self.capture()
             return result
         finally:
             self.control.dispose()
@@ -349,19 +376,12 @@ class App:
     def settings(self):
         dialog = Dialog(self, "Assinafy — conexão", 400, 200)
         dialog.label("environment", "Ambiente: " + self.config.environment, 14, 14, 370)
-        ready = bool(self.config.client_id and self.config.redirect_uri)
-        message = (
-            (
-                "Conecte sua conta no navegador e escolha o workspace.\n"
-                "A extensão não solicita sua senha Assinafy."
-            )
-            if ready
-            else (
-                "Esta distribuição aguarda o client_id público da Assinafy.\n"
-                "Instale o pacote configurado quando ele estiver disponível."
-            )
+        dialog.label(
+            "intro",
+            "Conecte sua conta no navegador e escolha o workspace.\n"
+            "A extensão não solicita sua senha Assinafy.",
+            14, 40, 370, 40,
         )
-        dialog.label("intro", message, 14, 40, 370, 40)
         dialog.label(
             "storage",
             "Para manter a conexão após fechar o aplicativo, configure uma senha "
@@ -391,8 +411,8 @@ class App:
             workflow.account = None
             self.box("Conexão revogada.")
 
-        dialog.button("connect", "Conectar", 14, 157, fn=connect).setEnable(ready)
-        dialog.button("disconnect", "Desconectar", 112, 157, fn=disconnect).setEnable(ready)
+        dialog.button("connect", "Conectar", 14, 157, fn=connect)
+        dialog.button("disconnect", "Desconectar", 112, 157, fn=disconnect)
         dialog.button("close", "Fechar", 296, 157, kind=2)
         dialog.execute()
 
@@ -405,7 +425,7 @@ class App:
                     return (
                         doc,
                         pdf_filter,
-                        {"title": doc.Title, "module": module, "modified": bool(doc.isModified())},
+                        {"title": doc.Title, "module": module},
                     )
         raise ValueError("Abra um documento no Writer, Calc, Impress ou Draw.")
 
@@ -449,32 +469,34 @@ class App:
             d.add("ListBox", name, x, 292, 192, 20, Dropdown=True,
                   StringItemList=items, SelectedItems=(0,), HelpText=label)
         d.label("hint", "Mesma etapa: paralelo. Certificado: sozinho na etapa.", 14, 321, 392, 22)
-        d.button("add", "Adicionar", 216, 352, kind=1)
+
+        def build():
+            values = d.values
+            first = values["role"]["SelectedItems"][0]
+            second = values["second_role"]["SelectedItems"][0]
+            capacities = (roles[first], roles[second - 1]) if second else (roles[first],)
+            step = values["step"]["Text"].strip()
+            if not re.fullmatch(r"[0-9]{1,3}", step) or not 1 <= int(step) <= 100:
+                raise ValueError("Informe a etapa como um inteiro de 1 a 100.")
+            recipient = Recipient(
+                values["name"]["Text"].strip(),
+                values["email"]["Text"].strip(),
+                values["government"]["Text"].strip(),
+                methods[values["method"]["SelectedItems"][0]][0],
+                int(step),
+                values["phone"]["Text"].strip(),
+                ("", "Email", "Whatsapp")[values["notification"]["SelectedItems"][0]],
+                capacities if capacities != ("Sign",) else (),
+            )
+            recipient.validate()
+            return recipient
+
+        d.submit("add", "Adicionar", 216, 352, 90, build)
         d.button("cancel", "Cancelar", 316, 352, kind=2)
-        if d.execute() != 1:
-            return None
-        values = d.values
-        first = values["role"]["SelectedItems"][0]
-        second = values["second_role"]["SelectedItems"][0]
-        capacities = (roles[first], roles[second - 1]) if second else (roles[first],)
-        step = values["step"]["Text"].strip()
-        if not step.isascii() or not step.isdigit() or len(step) > 3 or not 1 <= int(step) <= 100:
-            raise ValueError("Informe a etapa como um inteiro de 1 a 100.")
-        recipient = Recipient(
-            values["name"]["Text"].strip(),
-            values["email"]["Text"].strip(),
-            values["government"]["Text"].strip(),
-            methods[values["method"]["SelectedItems"][0]][0],
-            int(step),
-            values["phone"]["Text"].strip(),
-            ("", "Email", "Whatsapp")[values["notification"]["SelectedItems"][0]],
-            capacities if capacities != ("Sign",) else (),
-        )
-        recipient.validate()
-        return recipient
+        return build() if d.execute() == 1 else None
 
     def compose(self, document_id=None):
-        d = Dialog(self, "Assinafy — preparar envio", 440, 380)
+        d = Dialog(self, "Assinafy — preparar envio", 440, 405)
         if document_id:
             workflow = self.get_workflow()
             existing = self.busy("Consultando documento", lambda: workflow.document(document_id))
@@ -514,20 +536,28 @@ class App:
         d.add("ListBox", "reminder", 14, 299, 170, 20, Dropdown=True,
               StringItemList=tuple(REMINDERS.values()), SelectedItems=(0,),
               HelpText="Até cinco lembretes automáticos por signatário com convite por e-mail")
-        d.add("CheckBox", "scroll", 196, 299, 228, 20, State=0,
-              Label="Exigir rolagem até o fim antes de assinar")
-        d.button("continue", "Revisar PDF…", 222, 343, 102, kind=1)
-        d.button("cancel", "Cancelar", 334, 343, kind=2)
-        if d.execute() == 1:
-            return self.send_flow(
+        for index, (name, label) in enumerate(SEND_FLAGS.items()):
+            d.add("CheckBox", name, 196, 283 + index * 19, 228, 18, State=0, Label=label)
+
+        def request():
+            return (
                 recipients,
                 d.values["message"]["Text"],
                 d.values["expires"]["Text"].strip() or None,
-                doc=doc,
-                document_id=document_id,
-                reminder=tuple(REMINDERS)[d.values["reminder"]["SelectedItems"][0]],
-                scroll=bool(d.values["scroll"]["State"]),
+                SendOptions(
+                    tuple(REMINDERS)[d.values["reminder"]["SelectedItems"][0]],
+                    **{name: bool(d.values[name]["State"]) for name in SEND_FLAGS},
+                ),
             )
+
+        def check():
+            validate_request(*request())
+            self.busy("Consultando workspace", self.get_workflow().account_info)
+
+        d.submit("continue", "Revisar PDF…", 222, 371, 102, check)
+        d.button("cancel", "Cancelar", 334, 371, kind=2)
+        if d.execute() == 1:
+            return self.send_flow(*request(), doc=doc, document_id=document_id)
         return {"status": "cancelled"}
 
     def preview(self, path):
@@ -607,10 +637,10 @@ class App:
             pdf.close(True)
 
     def send_flow(
-        self, recipients, message="", expires_at=None, doc=None, document_id=None, *,
-        reminder=None, scroll=False,
+        self, recipients, message="", expires_at=None, options=NO_OPTIONS, *,
+        doc=None, document_id=None,
     ):
-        validate_request(recipients, message, expires_at, reminder=reminder, scroll=scroll)
+        validate_request(recipients, message, expires_at, options)
         workflow = self.get_workflow()
         account = self.busy("Consultando workspace", workflow.account_info)
         if document_id:
@@ -623,7 +653,7 @@ class App:
         else:
             pdf_filter, module = next(v for k, v in FILTERS.items() if doc.supportsService(k))
             info = {"title": doc.Title, "module": module}
-        filename = re.sub(r"[\\/\r\n]", "-", Path(info["title"]).stem)[:240] + ".pdf"
+        filename = re.sub(r"[\\/\r\n]", "-", base_name(info["title"]))[:240] + ".pdf"
         with tempfile.TemporaryDirectory(prefix="assinafy-preview-") as temporary:
             path = Path(temporary) / filename
             if document_id:
@@ -647,9 +677,12 @@ class App:
                 for r in recipients
             )
             summary += (
-                f"\n\nLembretes por e-mail: {REMINDERS[reminder]}"
-                + (" (até cinco por signatário com convite por e-mail)" if reminder else "")
-                + f"\nExigir rolagem até o fim: {'sim' if scroll else 'não'}"
+                f"\n\nLembretes por e-mail: {REMINDERS[options.reminder]}"
+                + (" (até cinco por signatário com convite por e-mail)" if options.reminder else "")
+                + "".join(
+                    f"\n{label}: {'sim' if getattr(options, name) else 'não'}"
+                    for name, label in SEND_FLAGS.items()
+                )
             )
             if not document_id and not self.box(
                 f"Workspace: {account.get('name', account['id'])}\nArquivo: {filename}\n\n"
@@ -660,13 +693,15 @@ class App:
                 return {"status": "cancelled"}
             if document_id:
                 estimate = self.busy(
-                    "Consultando custo", lambda: workflow.estimate(document_id, recipients)
+                    "Consultando custo", lambda: workflow.estimate(document_id, recipients, options)
                 )
                 prepared = {"document_id": document_id, "estimate": estimate}
             else:
                 prepared = self.busy(
                     "Preparando documento",
-                    lambda: workflow.prepare(pdf, filename, recipients, message, expires_at),
+                    lambda: workflow.prepare(
+                        pdf, filename, recipients, message, expires_at, options
+                    ),
                 )
         document_id = prepared["document_id"]
         estimate = prepared["estimate"]
@@ -692,8 +727,7 @@ class App:
             return {"status": "prepared", "document_id": document_id}
         assignment = self.busy(
             "Enviando convites", lambda: workflow.send(
-                document_id, recipients, message, expires_at,
-                max_total_credits=cost, reminder=reminder, scroll=scroll,
+                document_id, recipients, message, expires_at, options, max_total_credits=cost,
             )
         )
         self.box("Pedido criado. Confira a entrega em Notificações.\nDocumento: " + document_id)
@@ -780,7 +814,7 @@ class App:
 
         def refresh():
             nonlocal doc, signers
-            previous = doc.get("assignment")
+            previous = doc.get("artifacts")
             doc = self.busy("Atualizando status", lambda: workflow.document(document_id))
             title.getModel().Label = doc.get("name", document_id)
             text = "Status: " + doc.get("status", "") + " · " + document_id
@@ -788,10 +822,10 @@ class App:
                 text += "\nEnvelope: " + envelope["name"]
             status.getModel().Label = text
             signers = (doc.get("assignment") or {}).get("signers", [])
-            if not previous and any(
-                s.get("verification_method") == "DigitalCertificate" for s in signers
-            ):
-                selection.getModel().SelectedItems = (3,)
+            available = doc.get("artifacts") or {}
+            if available != previous:
+                best = next((k for k in ("pades", "certificated") if k in available), "original")
+                selection.getModel().SelectedItems = ([k for k, _ in artifacts].index(best),)
             listing.getModel().StringItemList = tuple(
                 f"{s.get('step') or 1}. {s.get('full_name', '')} <{s.get('email') or '—'}> · "
                 + ("assinado" if s.get("completed") else "pendente")
@@ -843,7 +877,7 @@ class App:
                 + "Canais: " + ", ".join(signer.get("notification_methods") or ["não informado"])
                 + "\nA abertura registrada não comprova a leitura.\n\n"
                 + ("\n\n".join(
-                    f"{entry['event']}: {entry['status']}\n"
+                    f"{entry.get('event') or '—'}: {entry.get('status') or '—'}\n"
                     f"Envio: {entry.get('sent_at') or '—'} · "
                     f"Entrega: {entry.get('delivered_at') or '—'}\n"
                     f"Abertura: {entry.get('opened_at') or '—'} · "
@@ -865,10 +899,10 @@ class App:
             artifact = artifacts[selection.getSelectedItemPos()][0]
             suffix = ".zip" if artifact == "bundle" else ".pdf"
             picker = service(self.ctx, "ui.dialogs.FilePicker")
-            picker.initialize((2,))
+            picker.initialize((FILESAVE_AUTOEXTENSION,))
             picker.setTitle("Salvar documento Assinafy")
             picker.setDefaultName(
-                Path(doc.get("name", "documento.pdf")).stem + "-" + artifact + suffix
+                base_name(doc.get("name", "documento.pdf")) + "-" + artifact + suffix
             )
             picker.appendFilter(suffix[1:].upper(), "*" + suffix)
             try:
@@ -877,9 +911,9 @@ class App:
                 target = Path(uno.fileUrlToSystemPath(picker.getFiles()[0]))
             finally:
                 picker.dispose()
-            raw = self.busy("Baixando documento", lambda: workflow.download(document_id, artifact))
             if target.exists():
                 raise ValueError("Escolha outro nome. O arquivo existente foi preservado.")
+            raw = self.busy("Baixando documento", lambda: workflow.download(document_id, artifact))
             with target.open("xb") as handle:
                 handle.write(raw)
             self.box("Documento salvo em " + str(target))
@@ -968,14 +1002,14 @@ class App:
                     "Moeda dos valores: " + (current.get("currency") or "—"),
                     "Renovação automática: " + (
                         "sem alteração" if "auto_renew" not in terms
-                        else "sim" if terms["auto_renew"] else "não"
+                        else "sim" if auto_renews(terms) else "não"
                     ),
                 ]
             lines += [f"{label}: {terms.get(key) if terms.get(key) is not None else '—'}"
                       for key, label, _ in TERM_FIELDS]
             if not amendment:
                 lines += [
-                    "Renovação automática: " + ("sim" if terms.get("auto_renew") else "não"),
+                    "Renovação automática: " + ("sim" if auto_renews(terms) else "não"),
                     "Período: " + str(terms.get("term", "—")),
                 ]
             blocked = current is None and doc.get("status") in {
@@ -1004,15 +1038,19 @@ class App:
             form.label("relation_label", "Tipo de instrumento", 14, 57, 240)
             form.add("ListBox", "relation", 14, 74, 240, 20, Dropdown=True,
                      StringItemList=tuple(label for _, label in RELATIONS), SelectedItems=(0,))
-            form.button("continue", "Continuar…", 226, 116, kind=1)
-            form.button("cancel", "Cancelar", 326, 116, kind=2)
-            if form.execute() == 1:
+
+            def parent_id():
                 parent = form.values["parent"]["Text"].strip()
                 if not parent or parent == document_id:
                     raise ValueError("Informe outro documento como contrato principal.")
+                return parent
+
+            form.submit("continue", "Continuar…", 226, 116, 90, parent_id)
+            form.button("cancel", "Cancelar", 326, 116, kind=2)
+            if form.execute() == 1:
                 relation = RELATIONS[form.values["relation"]["SelectedItems"][0]][0]
                 self.contract_editor(document_id, None, link={
-                    "parent_document_id": parent, "relation_type": relation,
+                    "parent_document_id": parent_id(), "relation_type": relation,
                 })
                 refresh()
 
@@ -1088,18 +1126,20 @@ class App:
             fields = tuple(field for field in fields if field[0] in allowed)
         d = Dialog(self, "Assinafy — termos do instrumento" if amendment else "Assinafy — termos",
                    500, 335)
+        shown = {key: str(original[key]) if original.get(key) is not None else ""
+                 for key, _, _ in fields}
         for index, (key, label, _) in enumerate(fields):
-            d.edit(key, label, str(original[key]) if original.get(key) is not None else "",
+            d.edit(key, label, shown[key],
                    14 + index % 2 * 245, 12 + index // 2 * 45, 226)
         show_auto = not amendment or relation == "amendment"
+        auto_state = 2 if amendment and "auto_renew" not in original else int(auto_renews(original))
         if show_auto:
             d.add("CheckBox", "auto_renew", 14, 198, 300, 18,
                   Label="Renovar automaticamente" + (
                       " (indefinido: sem alteração)" if amendment else ""
                   ),
                   TriState=amendment,
-                  State=2 if amendment and "auto_renew" not in original
-                  else int(bool(original.get("auto_renew"))))
+                  State=auto_state)
         statuses = ("draft", "active", "expired", "terminated") if current is None else (
             "draft", "active",
         )
@@ -1114,31 +1154,32 @@ class App:
         d.label("hint", "Deixar um campo vazio remove seu valor. No instrumento pendente, "
                 "remove apenas essa alteração; os termos do contrato principal permanecem.",
                 14, 266, 472, 28)
-        d.button("save", "Revisar…", 296, 306, kind=1)
+
+        def changes():
+            payload = dict(link or {})
+            for key, _, kind in fields:
+                text = d.values[key]["Text"]
+                if text != shown[key]:
+                    payload[key] = parse_term(text, kind)
+            if show_auto:
+                state = d.values["auto_renew"]["State"]
+                if state != auto_state:
+                    payload["auto_renew"] = None if state == 2 else bool(state)
+            if show_status:
+                status = statuses[d.values["status"]["SelectedItems"][0]]
+                if status != original.get("status"):
+                    payload["status"] = status
+            merged = {**original, **payload}
+            if merged.get("start_date") and merged.get("end_date"):
+                if merged["end_date"] < merged["start_date"]:
+                    raise ValueError("O término não pode ser anterior ao início.")
+            return payload
+
+        d.submit("save", "Revisar…", 296, 306, 90, changes)
         d.button("cancel", "Cancelar", 396, 306, kind=2)
-        if d.execute() != 1:
-            return
-        payload = dict(link or {})
-        for key, _, kind in fields:
-            value = parse_term(d.values[key]["Text"], kind)
-            if value != original.get(key):
-                payload[key] = value
-        if show_auto:
-            state = d.values["auto_renew"]["State"]
-            value = None if state == 2 else bool(state)
-            previous = original.get("auto_renew") if amendment else bool(original.get("auto_renew"))
-            if value != previous:
-                payload["auto_renew"] = value
-        if show_status:
-            status = statuses[d.values["status"]["SelectedItems"][0]]
-            if status != original.get("status"):
-                payload["status"] = status
+        payload = changes() if d.execute() == 1 else None
         if not payload:
             return
-        merged = {**original, **payload}
-        if merged.get("start_date") and merged.get("end_date"):
-            if merged["end_date"] < merged["start_date"]:
-                raise ValueError("O término não pode ser anterior ao início.")
         labels = {key: label for key, label, _ in TERM_FIELDS} | {
             "auto_renew": "Renovação automática", "status": "Situação",
             "parent_document_id": "Contrato principal", "relation_type": "Instrumento",
